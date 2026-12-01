@@ -88,6 +88,7 @@ function buildDecisionReasonLabel(value?: string | null) {
 }
 
 const SEND_STATUS_LABELS: Record<string, string> = {
+  skipped: '已跳过',
   success: '发送成功',
   failed: '发送失败',
   unknown: '待确认',
@@ -96,6 +97,7 @@ const SEND_STATUS_LABELS: Record<string, string> = {
 }
 
 const SEND_STATUS_CLASSES: Record<string, string> = {
+  skipped: 'text-slate-500 dark:text-slate-400',
   success: 'text-green-600 dark:text-green-400',
   failed: 'text-red-600 dark:text-red-400',
   unknown: 'text-slate-500 dark:text-slate-400',

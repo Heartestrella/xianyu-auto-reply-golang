@@ -41,6 +41,9 @@ type Account struct {
 type Incoming struct {
 	AccountID, SenderID, SenderName, ChatID, ItemID, Text, Type string
 	Images                                                      []string
+	MessageID                                                   string
+	SentAt                                                      time.Time
+	System                                                      bool
 	// IsSelf marks IM echo messages sent by the currently connected seller.
 	// The online-chat page uses it to render the bubble on the right.
 	IsSelf     bool
@@ -49,6 +52,7 @@ type Incoming struct {
 }
 type replyDecision struct {
 	Text, ImageURL, RecordItemID string
+	Reason, RuleType             string
 	RecordOnce, Suppress         bool
 	RawPayload                   []byte
 }
@@ -397,6 +401,11 @@ func (m *Manager) connect(ctx context.Context, a Account) error {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		var response map[string]any
 		if json.Unmarshal(raw, &response) == nil {
+			if ack := PushAcknowledgement(response); len(ack) > 0 {
+				if e = write(websocket.TextMessage, ack); e != nil {
+					return e
+				}
+			}
 			if mid := responseMID(response); mid != "" {
 				active.pendingMu.Lock()
 				waiter := active.pending[mid]
@@ -424,6 +433,8 @@ func (m *Manager) connect(ctx context.Context, a Account) error {
 }
 
 func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, incoming Incoming, write func(int, []byte) error) error {
+	incoming.SenderID = trimGoofish(incoming.SenderID)
+	uid = trimGoofish(uid)
 	incoming.IsSelf = incoming.SenderID == uid
 	m.persistIncoming(ctx, a, incoming)
 	if m.onMessage != nil {
@@ -432,39 +443,95 @@ func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, inc
 	if incoming.SenderID != uid {
 		go m.notifyIncoming(context.Background(), a, incoming)
 	}
-	if incoming.SenderID == uid || incoming.Type != "text" || strings.TrimSpace(incoming.Text) == "" || isSystemNotice(incoming) {
+	if incoming.IsSelf {
+		return nil
+	}
+	if isSystemNotice(incoming) {
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "skipped", "system_message", nil)
+		return nil
+	}
+	if incoming.Type != "text" || strings.TrimSpace(incoming.Text) == "" {
 		return nil
 	}
 	if m.isBlacklisted(ctx, a, incoming) || m.filteredMessage(ctx, a, incoming.Text, "skip_reply") {
 		_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'blacklist_skip',?,?,?)`, a.OwnerID, a.AccountID, incoming.SenderID, `{"status":"skipped"}`)
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "skipped", "skip_reply_filter", nil)
 		return nil
 	}
+	claim, reason, err := m.claimReply(ctx, a, incoming, time.Now())
+	if err != nil {
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "failed", "failed", err)
+		return err
+	}
+	if reason != "" {
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "skipped", reason, nil)
+		return nil
+	}
+	written := 0
+	defer func() {
+		// Keep successful segments reserved even if a later segment fails. A
+		// replay must never resend the already written prefix of a reply.
+		m.finishReplyClaim(a, claim, written > 0)
+	}()
 	reply := m.matchReply(ctx, a, incoming)
 	if reply.Text == "" && reply.ImageURL == "" && len(reply.RawPayload) == 0 {
+		m.logReplyDecision(ctx, a, incoming, reply, "skipped", firstNonempty(reply.Reason, "no_rule_matched"), nil)
+		return nil
+	}
+	pending := []*replySendReceipt{}
+	watching := false
+	defer func() {
+		if !watching {
+			for _, receipt := range pending {
+				receipt.close()
+			}
+		}
+	}()
+	send := func(payload []byte) error {
+		if receipt := m.trackReplySend(a.AccountID, payload); receipt != nil {
+			pending = append(pending, receipt)
+		}
+		if err := write(websocket.TextMessage, payload); err != nil {
+			m.logReplyDecision(ctx, a, incoming, reply, "failed", "send_failed", err)
+			return err
+		}
+		written++
 		return nil
 	}
 	for _, segment := range replySegments(reply.Text) {
 		payload, _ := TextMessage(incoming.ChatID, incoming.SenderID, uid, segment)
-		if err := write(websocket.TextMessage, payload); err != nil {
+		if err := send(payload); err != nil {
 			return err
 		}
 	}
 	if reply.ImageURL != "" {
 		payload, _ := ImageMessage(incoming.ChatID, incoming.SenderID, uid, reply.ImageURL, 0, 0)
-		if err := write(websocket.TextMessage, payload); err != nil {
+		if err := send(payload); err != nil {
 			return err
 		}
 	}
 	if len(reply.RawPayload) > 0 {
-		if err := write(websocket.TextMessage, reply.RawPayload); err != nil {
+		if err := send(reply.RawPayload); err != nil {
 			return err
 		}
 	}
-	if reply.RecordOnce {
-		_, _ = m.db.ExecContext(ctx, `INSERT OR IGNORE INTO default_reply_records(owner_id,account_id,item_id,user_id) VALUES(?,?,?,?)`, a.OwnerID, a.AccountID, reply.RecordItemID, incoming.SenderID)
+	if written == 0 {
+		m.logReplyDecision(ctx, a, incoming, reply, "skipped", "empty_reply", nil)
+		return nil
 	}
-	logData, _ := json.Marshal(map[string]any{"status": "sent", "image_url": reply.ImageURL, "external_contact": len(reply.RawPayload) > 0, "default_reply_item_id": reply.RecordItemID, "reply_once": reply.RecordOnce})
-	_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'auto_reply',?,?,?)`, a.OwnerID, a.AccountID, reply.Text, string(logData))
+	var onceRecordID int64
+	if reply.RecordOnce && written > 0 {
+		if result, err := m.db.ExecContext(ctx, `INSERT OR IGNORE INTO default_reply_records(owner_id,account_id,item_id,user_id) VALUES(?,?,?,?)`, a.OwnerID, a.AccountID, reply.RecordItemID, incoming.SenderID); err == nil {
+			if count, _ := result.RowsAffected(); count == 1 {
+				onceRecordID, _ = result.LastInsertId()
+			}
+		}
+	}
+	logID := m.logReplyDecision(ctx, a, incoming, reply, "sent", "reply_sent", nil)
+	if len(pending) > 0 {
+		watching = true
+		go m.watchReplySend(ctx, a, claim, logID, onceRecordID, written, pending)
+	}
 	return nil
 }
 
@@ -499,7 +566,7 @@ func replySegments(text string) []string {
 
 func responseMID(value map[string]any) string {
 	if headers, ok := value["headers"].(map[string]any); ok {
-		return strings.TrimSpace(fmt.Sprint(headers["mid"]))
+		return strings.TrimSpace(text(headers["mid"]))
 	}
 	return ""
 }
@@ -747,8 +814,7 @@ func orderStatusFromMessage(message string) string {
 }
 
 func isSystemNotice(v Incoming) bool {
-	name := strings.TrimSpace(v.SenderName)
-	return name == "交易消息" || name == "系统消息" || name == "闲鱼消息"
+	return isAutoReplySystemNotice(v)
 }
 
 // persistOrderEvent mirrors the original websocket service's card-message
@@ -1000,6 +1066,10 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 				continue
 			}
 			if matchesKeyword(v.Text, k) {
+				ruleType := "keyword_common"
+				if item != "" {
+					ruleType = "keyword_item"
+				}
 				switch typ {
 				case "image":
 					extra := map[string]any{}
@@ -1008,17 +1078,17 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 					if imageURL == "" {
 						imageURL = strings.TrimSpace(reply)
 					}
-					return replyDecision{ImageURL: imageURL}
+					return replyDecision{ImageURL: imageURL, RuleType: ruleType}
 				case "text", "":
-					return replyDecision{Text: reply}
+					return replyDecision{Text: reply, RuleType: ruleType}
 				default:
-					return replyDecision{Suppress: true}
+					return replyDecision{Suppress: true, Reason: "empty_reply", RuleType: ruleType}
 				}
 			}
 		}
 	}
 	if reply := m.aiReply(ctx, a, v); reply != "" {
-		return replyDecision{Text: reply}
+		return replyDecision{Text: reply, RuleType: "ai"}
 	}
 	if v.ItemID != "" {
 		var raw string
@@ -1027,6 +1097,7 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 			_ = json.Unmarshal([]byte(raw), &item)
 			if settings, ok := item["default_reply"].(map[string]any); ok {
 				if decision := m.defaultReplyDecision(ctx, a, v, settings, v.ItemID); decision.Text != "" || decision.ImageURL != "" || len(decision.RawPayload) > 0 || decision.Suppress {
+					decision.RuleType = "default_item"
 					return decision
 				}
 			}
@@ -1042,7 +1113,9 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 	if stringSetting(settings, "reply_content") == "" && legacy != "" {
 		settings["reply_content"] = legacy
 	}
-	return m.defaultReplyDecision(ctx, a, v, settings, "")
+	decision := m.defaultReplyDecision(ctx, a, v, settings, "")
+	decision.RuleType = "default_account"
+	return decision
 }
 
 func (m *Manager) defaultReplyDecision(ctx context.Context, a Account, v Incoming, settings map[string]any, itemID string) replyDecision {
@@ -1058,7 +1131,7 @@ func (m *Manager) defaultReplyDecision(ctx context.Context, a Account, v Incomin
 		var exists int
 		_ = m.db.QueryRowContext(ctx, `SELECT count(*) FROM default_reply_records WHERE owner_id=? AND account_id=? AND item_id=? AND user_id=?`, a.OwnerID, a.AccountID, itemID, v.SenderID).Scan(&exists)
 		if exists > 0 {
-			return replyDecision{Suppress: true}
+			return replyDecision{Suppress: true, Reason: "default_reply_once"}
 		}
 	}
 	text := ""
@@ -1348,9 +1421,12 @@ func ParseIncomingMany(account string, raw []byte) []Incoming {
 					if err != nil {
 						continue
 					}
-					decoded, err := decodeMessagePack(packed)
-					if err != nil {
-						continue
+					var decoded any
+					if json.Unmarshal(packed, &decoded) != nil {
+						decoded, err = decodeMessagePack(packed)
+						if err != nil {
+							continue
+						}
 					}
 					if candidate := object(decoded); candidate != nil {
 						if incoming, ok := parseIncomingObject(account, candidate, raw); ok {
@@ -1381,18 +1457,24 @@ func parseIncomingObject(account string, root map[string]any, raw []byte) (Incom
 	}
 	ten := object(one["10"])
 	v := Incoming{AccountID: account, Raw: append([]byte(nil), raw...), ReceivedAt: time.Now(), Type: "text"}
-	v.ChatID = trimGoofish(firstNonempty(text(one["3"]), text(one["2"])))
+	// Field 2 is the conversation; field 3 is the server message ID.
+	v.ChatID = trimGoofish(text(one["2"]))
+	v.MessageID = incomingMessageID(one, ten)
+	if millis, err := strconv.ParseInt(text(one["5"]), 10, 64); err == nil && millis > 0 {
+		v.SentAt = time.UnixMilli(millis)
+	}
 	if ten != nil {
-		v.SenderID = text(ten["senderUserId"])
+		v.SenderID = trimGoofish(text(ten["senderUserId"]))
 		v.SenderName = text(ten["senderNick"])
 		if v.SenderName == "" {
 			v.SenderName = text(ten["reminderTitle"])
 		}
 		v.Text = text(ten["reminderContent"])
 		v.ItemID = itemID(ten)
-		if sid := fieldQueryValue(ten, "sid"); sid != "" {
-			v.ChatID = sid
+		if v.ChatID == "" {
+			v.ChatID = trimGoofish(fieldQueryValue(ten, "sid"))
 		}
+		v.System = stringSetting(object(ten["extJson"]), "msgArg1") == "MsgTips"
 	} else {
 		sender := object(one["1"])
 		if sender != nil {
@@ -1400,16 +1482,20 @@ func parseIncomingObject(account string, root map[string]any, raw []byte) (Incom
 		}
 		v.SenderName = "系统"
 	}
+	if v.SenderID == "" {
+		v.SenderID = trimGoofish(text(object(one["1"])["1"]))
+	}
 	six := object(one["6"])
 	three := object(nil)
 	if six != nil {
 		three = object(six["3"])
 	}
 	if three != nil {
-		if c := decodeContent(text(three["5"])); c != nil {
-			applyContent(&v, c)
-		} else if c := decodeContent(text(three["1"])); c != nil {
-			applyContent(&v, c)
+		for _, key := range []string{"5", "1"} {
+			if c := decodeContent(text(three[key])); isMessageContent(c) {
+				applyContent(&v, c)
+				break
+			}
 		}
 		if v.Text == "" {
 			v.Text = text(three["2"])
@@ -1455,7 +1541,9 @@ func text(v any) string {
 	}
 	return fmt.Sprint(v)
 }
-func trimGoofish(v string) string { return strings.Split(v, "@")[0] }
+func trimGoofish(v string) string {
+	return strings.TrimSpace(strings.Split(strings.TrimSpace(v), "@")[0])
+}
 func decodeContent(v string) map[string]any {
 	if v == "" {
 		return nil
@@ -1471,6 +1559,11 @@ func decodeContent(v string) map[string]any {
 	return nil
 }
 func applyContent(v *Incoming, c map[string]any) {
+	if c["dxCard"] != nil {
+		v.Type = "card"
+		v.System = true
+		return
+	}
 	ct := int64(0)
 	switch x := c["contentType"].(type) {
 	case float64:
