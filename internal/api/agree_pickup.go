@@ -89,6 +89,10 @@ func (s *Server) agreePickupAgree(w http.ResponseWriter, r *http.Request) {
 		ok(w, "您已同意发货，以下为发货内容", map[string]any{"order_no": o.OrderNo, "content": raw["delivery_content"], "already_agreed": true})
 		return
 	}
+	if xianyu.HasDeliveryAttempt(raw) {
+		write(w, 200, response{Success: false, Message: "订单已有取卡或发卡记录，请联系卖家核对；本次未重复耗卡"})
+		return
+	}
 	if !oneOf(strings.ToLower(o.Status), "pending_ship", "pending", "paid", "待发货") {
 		write(w, 200, response{Success: false, Message: "当前订单状态不可发货"})
 		return

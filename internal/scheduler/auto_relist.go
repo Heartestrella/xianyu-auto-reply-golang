@@ -71,13 +71,15 @@ func (e *Engine) discoverRelistEvents(ctx context.Context) error {
 	// surfaces the earliest eligible order per scan; a rule that already has an
 	// unfinished event for the watched item is skipped so several orders for the
 	// same item cannot trigger concurrent reposts.
-	eligible := `trim(COALESCE(json_extract(%s.data,'$.delivery_content'),json_extract(%s.data,'$.deliveryContent'),''))<>''
+	eligible := `COALESCE(json_extract(%s.data,'$.delivery_result.delivery_incomplete'),0)=0
+		  AND COALESCE(json_extract(%s.data,'$.delivery_send_in_progress'),0)=0
+		  AND trim(COALESCE(json_extract(%s.data,'$.delivery_content'),json_extract(%s.data,'$.deliveryContent'),''))<>''
 		  AND ((lower(%s.status) IN ('shipped','completed','已发货','已完成') AND lower(COALESCE(%s.delivery_method,''))='auto')
 		    OR (COALESCE(json_extract(%s.data,'$.card_only_delivered'),json_extract(%s.data,'$.cardOnlyDelivered'),0)=1
 		      AND lower(COALESCE(%s.delivery_method,'')) IN ('auto','scheduled')
 		      AND lower(%s.status) NOT IN ('cancelled','refunded','refunding','已取消','已退款','退款中')))`
-	orderCondition := fmt.Sprintf(eligible, "o", "o", "o", "o", "o", "o", "o", "o")
-	cursorCondition := fmt.Sprintf(eligible, "o2", "o2", "o2", "o2", "o2", "o2", "o2", "o2")
+	orderCondition := fmt.Sprintf(eligible, "o", "o", "o", "o", "o", "o", "o", "o", "o", "o")
+	cursorCondition := fmt.Sprintf(eligible, "o2", "o2", "o2", "o2", "o2", "o2", "o2", "o2", "o2", "o2")
 	_, err := e.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO xy_auto_relist_events
 		(user_id,rule_id,material_id,account_id,order_no,old_item_id,status,next_retry_at,publish_request_id,publish_state)
@@ -143,7 +145,7 @@ func (e *Engine) processRelistEvent(ctx context.Context, id int64, leaseSeconds,
 		return e.completeRelistMigration(ctx, ev, token, cardID, ev.PublishItemID.String)
 	}
 	var orderEligible int
-	err = e.db.QueryRowContext(ctx, `SELECT CASE WHEN trim(COALESCE(json_extract(data,'$.delivery_content'),json_extract(data,'$.deliveryContent'),''))<>'' AND ((lower(status) IN ('shipped','completed','已发货','已完成') AND lower(COALESCE(delivery_method,''))='auto') OR (COALESCE(json_extract(data,'$.card_only_delivered'),json_extract(data,'$.cardOnlyDelivered'),0)=1 AND lower(COALESCE(delivery_method,'')) IN ('auto','scheduled') AND lower(status) NOT IN ('cancelled','refunded','refunding','已取消','已退款','退款中'))) THEN 1 ELSE 0 END FROM xy_orders WHERE owner_id=? AND order_no=?`, ev.UserID, ev.OrderNo).Scan(&orderEligible)
+	err = e.db.QueryRowContext(ctx, `SELECT CASE WHEN COALESCE(json_extract(data,'$.delivery_result.delivery_incomplete'),0)=0 AND COALESCE(json_extract(data,'$.delivery_send_in_progress'),0)=0 AND trim(COALESCE(json_extract(data,'$.delivery_content'),json_extract(data,'$.deliveryContent'),''))<>'' AND ((lower(status) IN ('shipped','completed','已发货','已完成') AND lower(COALESCE(delivery_method,''))='auto') OR (COALESCE(json_extract(data,'$.card_only_delivered'),json_extract(data,'$.cardOnlyDelivered'),0)=1 AND lower(COALESCE(delivery_method,'')) IN ('auto','scheduled') AND lower(status) NOT IN ('cancelled','refunded','refunding','已取消','已退款','退款中'))) THEN 1 ELSE 0 END FROM xy_orders WHERE owner_id=? AND order_no=?`, ev.UserID, ev.OrderNo).Scan(&orderEligible)
 	if err != nil || orderEligible != 1 {
 		return e.finishRelistEvent(ctx, ev, token, "skipped", "订单已不满足自动续售条件", "", false)
 	}

@@ -173,7 +173,12 @@ func (e *Engine) redelivery(ctx context.Context, cfg map[string]any) error {
 		cooldown = int(n)
 	}
 	threshold := time.Now().Unix() - int64(cooldown)
-	rows, err := e.db.QueryContext(ctx, `SELECT o.order_no FROM xy_orders o JOIN xy_accounts a ON a.owner_id=o.owner_id AND a.account_id=o.account_id WHERE a.status='active' AND a.scheduled_redelivery=1 AND (a.auto_confirm=1 OR a.only_send_card=1) AND lower(o.status) IN ('pending_ship','pending','paid','待发货') AND COALESCE(json_extract(o.data,'$.auto_delivered'),0)=0 AND COALESCE(json_extract(o.data,'$.last_redelivery_attempt'),0)<? ORDER BY o.id LIMIT 100`, threshold)
+	rows, err := e.db.QueryContext(ctx, `SELECT o.order_no FROM xy_orders o JOIN xy_accounts a ON a.owner_id=o.owner_id AND a.account_id=o.account_id WHERE a.status='active' AND a.scheduled_redelivery=1 AND (a.auto_confirm=1 OR a.only_send_card=1) AND lower(o.status) IN ('pending_ship','pending','paid','待发货') AND COALESCE(json_extract(o.data,'$.auto_delivered'),0)=0
+	 AND COALESCE(json_extract(o.data,'$.card_only_delivered'),0)=0
+	 AND COALESCE(json_extract(o.data,'$.delivery_card_sent'),0)=0
+	 AND COALESCE(json_extract(o.data,'$.delivery_send_in_progress'),0)=0
+	 AND COALESCE(json_extract(o.data,'$.delivery_result.delivery_incomplete'),0)=0
+	 AND COALESCE(json_extract(o.data,'$.last_redelivery_attempt'),0)<? ORDER BY o.id LIMIT 100`, threshold)
 	if err != nil {
 		return err
 	}

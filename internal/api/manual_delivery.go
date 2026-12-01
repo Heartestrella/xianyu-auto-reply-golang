@@ -25,8 +25,8 @@ func (s *Server) orderManualDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := map[string]any{}
 	_ = json.Unmarshal([]byte(o.Data), &raw)
-	if truthy(raw["card_only_delivered"]) {
-		write(w, 200, response{Success: false, Message: "该订单已执行过只发卡券，本次未重复发送；如需确认平台发货，请关闭该开关后使用无物流发货"})
+	if xianyu.HasDeliveryAttempt(raw) {
+		write(w, 200, response{Success: false, Message: "该订单已有发卡记录或发送结果待核对，本次未重复耗卡；请先核对买家收件情况，再使用无物流发货确认平台状态"})
 		return
 	}
 	if oneOf(strings.ToLower(o.Status), "shipped", "completed") {
