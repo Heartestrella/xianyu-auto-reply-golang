@@ -36,6 +36,8 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		`CREATE TABLE IF NOT EXISTS card_item_relations(id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER NOT NULL, item_id TEXT NOT NULL, source TEXT DEFAULT 'own', dock_record_id INTEGER, UNIQUE(card_id,item_id,source))`,
 		`CREATE TABLE IF NOT EXISTS default_replies(id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, account_id TEXT NOT NULL, reply TEXT DEFAULT '', enabled INTEGER DEFAULT 1, data TEXT DEFAULT '{}', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS default_reply_records(id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, account_id TEXT NOT NULL, item_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(owner_id,account_id,item_id,user_id))`,
+		`CREATE TABLE IF NOT EXISTS auto_reply_receipts(owner_id INTEGER NOT NULL, account_id TEXT NOT NULL, receipt_key TEXT NOT NULL, claim_token TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(owner_id,account_id,receipt_key))`,
+		`CREATE INDEX IF NOT EXISTS idx_auto_reply_receipts_expiry ON auto_reply_receipts(expires_at)`,
 		`CREATE TABLE IF NOT EXISTS system_settings(key TEXT PRIMARY KEY, value TEXT, description TEXT, is_public INTEGER DEFAULT 0, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS user_settings(owner_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT, description TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(owner_id,key))`,
 		`CREATE TABLE IF NOT EXISTS scheduled_tasks(task_code TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, cron TEXT, interval_seconds INTEGER, last_run_at TEXT, next_run_at TEXT, data TEXT DEFAULT '{}')`,
