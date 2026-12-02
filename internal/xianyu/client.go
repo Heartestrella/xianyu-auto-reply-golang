@@ -68,7 +68,7 @@ type Manager struct {
 	writers          map[string]*activeWriter
 	deliveryMu       sync.Mutex
 	deliveryMTOPCall func(context.Context, MTOPOptions) MTOPResult
-	ratings *RatingService
+	ratings          *RatingService
 }
 
 type activeWriter struct {

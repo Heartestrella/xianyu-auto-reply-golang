@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zhinianboke/xianyu-auto-go/internal/database"
 	"github.com/zhinianboke/xianyu-auto-go/internal/xianyu"
 )
 
@@ -250,8 +251,9 @@ func (e *Engine) dbBackup(ctx context.Context, cfg map[string]any) error {
 	name := "xianyu-" + time.Now().Format("20060102-150405") + ".db"
 	target := filepath.Join(backupDir, name)
 	started := time.Now()
-	escaped := strings.ReplaceAll(target, "'", "''")
-	if _, err = e.db.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); err != nil {
+	// The business pool serializes writes. Never occupy its only connection
+	// while copying the entire database: login, health and IM would all wait.
+	if err = database.BackupFile(ctx, databasePath, target); err != nil {
 		return err
 	}
 	info, err := os.Stat(target)
@@ -281,7 +283,7 @@ func (e *Engine) deliveryTimeout(ctx context.Context, cfg map[string]any) error 
 	if n, ok := cfg["timeout_minutes"].(float64); ok && n > 0 {
 		minutes = int(n)
 	}
-	_, err := e.db.ExecContext(ctx, `UPDATE event_logs SET data=json_set(COALESCE(data,'{}'),'$.send_status','timeout') WHERE kind='auto_delivery' AND json_extract(data,'$.send_status')='unknown' AND created_at<datetime('now',?)`, fmt.Sprintf("-%d minutes", minutes))
+	_, err := e.db.ExecContext(ctx, `UPDATE event_logs INDEXED BY idx_events_pending_delivery SET data=json_set(COALESCE(data,'{}'),'$.send_status','timeout') WHERE kind='auto_delivery' AND json_extract(data,'$.send_status')='unknown' AND created_at<datetime('now',?)`, fmt.Sprintf("-%d minutes", minutes))
 	return err
 }
 
