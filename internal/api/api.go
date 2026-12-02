@@ -54,6 +54,7 @@ type Server struct {
 	passwordMu      sync.Mutex
 	passwordLogins  map[string]*passwordLoginSession
 	orderMTOPCall   func(context.Context, xianyu.MTOPOptions) xianyu.MTOPResult
+	ratings         *xianyu.RatingService
 }
 type response struct {
 	Success bool   `json:"success"`
@@ -73,7 +74,8 @@ func New(db *sql.DB, cfg config.Config, log *slog.Logger) *Server {
 	s.registerLocalSliderSolver()
 	return s
 }
-func (s *Server) SetOnlineChecker(fn func(string) bool) { s.online = fn }
+func (s *Server) SetOnlineChecker(fn func(string) bool)          { s.online = fn }
+func (s *Server) SetRatingService(service *xianyu.RatingService) { s.ratings = service }
 func (s *Server) SetScheduler(trigger func(context.Context, string) error, running func(string) bool) {
 	s.triggerTask = trigger
 	s.taskRunning = running

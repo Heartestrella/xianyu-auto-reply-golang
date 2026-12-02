@@ -67,6 +67,7 @@ type Manager struct {
 	tokenFetcher func(context.Context, Account, string) (string, map[string]string, error)
 	writers      map[string]*activeWriter
 	deliveryMu   sync.Mutex
+	ratings      *RatingService
 }
 
 type activeWriter struct {
@@ -444,6 +445,11 @@ func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, inc
 		go m.notifyIncoming(context.Background(), a, incoming)
 	}
 	if incoming.IsSelf {
+		return nil
+	}
+	if IsRatingRequest(incoming.Text) && m.ratings != nil {
+		// RPCs awaited by evaluation need the socket reader to keep running.
+		go m.handleRatingRequest(ctx, a, incoming)
 		return nil
 	}
 	if isSystemNotice(incoming) {
@@ -1429,7 +1435,11 @@ func ParseIncomingMany(account string, raw []byte) []Incoming {
 						}
 					}
 					if candidate := object(decoded); candidate != nil {
-						if incoming, ok := parseIncomingObject(account, candidate, raw); ok {
+						decodedRaw, err := json.Marshal(candidate)
+						if err != nil {
+							continue
+						}
+						if incoming, ok := parseIncomingObject(account, candidate, decodedRaw); ok {
 							result = append(result, incoming)
 						}
 					}

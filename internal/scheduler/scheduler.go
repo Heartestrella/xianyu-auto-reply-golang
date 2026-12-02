@@ -34,6 +34,7 @@ type Engine struct {
 	sellerFill      func(context.Context) error
 	autoOrder       func(context.Context) error
 	mtopCall        func(context.Context, xianyu.MTOPOptions) xianyu.MTOPResult
+	ratings         *xianyu.RatingService
 }
 
 func New(db *sql.DB, log *slog.Logger) *Engine {
