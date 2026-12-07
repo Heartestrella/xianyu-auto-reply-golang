@@ -50,16 +50,8 @@ func (s *Server) updateScheduledTaskConfig(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if query.Has("retention_days") {
-		if code != "db_backup" {
-			fail(w, 400, "仅数据库备份任务支持保留天数")
-			return
-		}
-		days, err := strconv.Atoi(query.Get("retention_days"))
-		if err != nil || days < 1 || days > 365 {
-			fail(w, 400, "备份保留天数必须为1到365之间的整数")
-			return
-		}
-		cfg["retention_days"] = days
+		fail(w, 400, "保留策略按基准固定；运行日志保留天数请在系统设置中修改")
+		return
 	}
 	if query.Has("run_start_time") || query.Has("run_end_time") {
 		if code != "polish" {

@@ -41,6 +41,9 @@ type Account struct {
 type Incoming struct {
 	AccountID, SenderID, SenderName, ChatID, ItemID, Text, Type string
 	Images                                                      []string
+	MessageID                                                   string
+	SentAt                                                      time.Time
+	System                                                      bool
 	// IsSelf marks IM echo messages sent by the currently connected seller.
 	// The online-chat page uses it to render the bubble on the right.
 	IsSelf     bool
@@ -49,20 +52,29 @@ type Incoming struct {
 }
 type replyDecision struct {
 	Text, ImageURL, RecordItemID string
+	Reason, RuleType             string
 	RecordOnce, Suppress         bool
 	RawPayload                   []byte
 }
 type Manager struct {
-	db           *sql.DB
-	log          *slog.Logger
-	onMessage    func(Incoming)
-	mu           sync.Mutex
-	running      map[string]context.CancelFunc
-	online       map[string]bool
-	blocked      map[string][32]byte
-	tokenFetcher func(context.Context, Account, string) (string, map[string]string, error)
-	writers      map[string]*activeWriter
-	deliveryMu   sync.Mutex
+	db               *sql.DB
+	log              *slog.Logger
+	onMessage        func(Incoming)
+	mu               sync.Mutex
+	running          map[string]context.CancelFunc
+	online           map[string]bool
+	blocked          map[string][32]byte
+	tokenFetcher     func(context.Context, Account, string) (string, map[string]string, error)
+	writers          map[string]*activeWriter
+	deliveryMTOPCall func(context.Context, MTOPOptions) MTOPResult
+	ratings          *RatingService
+	deliveryLocks    sync.Map
+	deliverySend     func(context.Context, string, string, string, string) (string, error)
+	deliveryCreate   func(context.Context, string, string, string) (string, error)
+	deliveryImage    func(context.Context, string, string, string, string, int, int) (string, error)
+	deliveryWait     time.Duration
+	deliveryDataDir  string
+	deliveryRecover  func(context.Context, int64, string)
 }
 
 type activeWriter struct {
@@ -72,6 +84,9 @@ type activeWriter struct {
 }
 
 func NewManager(db *sql.DB, log *slog.Logger, onMessage func(Incoming)) *Manager {
+	if log == nil {
+		log = slog.Default()
+	}
 	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}}
 }
 func (m *Manager) Run(ctx context.Context) {
@@ -397,6 +412,11 @@ func (m *Manager) connect(ctx context.Context, a Account) error {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		var response map[string]any
 		if json.Unmarshal(raw, &response) == nil {
+			if ack := PushAcknowledgement(response); len(ack) > 0 {
+				if e = write(websocket.TextMessage, ack); e != nil {
+					return e
+				}
+			}
 			if mid := responseMID(response); mid != "" {
 				active.pendingMu.Lock()
 				waiter := active.pending[mid]
@@ -424,6 +444,8 @@ func (m *Manager) connect(ctx context.Context, a Account) error {
 }
 
 func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, incoming Incoming, write func(int, []byte) error) error {
+	incoming.SenderID = trimGoofish(incoming.SenderID)
+	uid = trimGoofish(uid)
 	incoming.IsSelf = incoming.SenderID == uid
 	m.persistIncoming(ctx, a, incoming)
 	if m.onMessage != nil {
@@ -432,39 +454,100 @@ func (m *Manager) handleIncoming(ctx context.Context, a Account, uid string, inc
 	if incoming.SenderID != uid {
 		go m.notifyIncoming(context.Background(), a, incoming)
 	}
-	if incoming.SenderID == uid || incoming.Type != "text" || strings.TrimSpace(incoming.Text) == "" || isSystemNotice(incoming) {
+	if incoming.IsSelf {
+		return nil
+	}
+	if IsRatingRequest(incoming.Text) && m.ratings != nil {
+		// RPCs awaited by evaluation need the socket reader to keep running.
+		go m.handleRatingRequest(ctx, a, incoming)
+		return nil
+	}
+	if isSystemNotice(incoming) {
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "skipped", "system_message", nil)
+		return nil
+	}
+	if incoming.Type != "text" || strings.TrimSpace(incoming.Text) == "" {
 		return nil
 	}
 	if m.isBlacklisted(ctx, a, incoming) || m.filteredMessage(ctx, a, incoming.Text, "skip_reply") {
 		_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'blacklist_skip',?,?,?)`, a.OwnerID, a.AccountID, incoming.SenderID, `{"status":"skipped"}`)
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "skipped", "skip_reply_filter", nil)
 		return nil
 	}
+	claim, reason, err := m.claimReply(ctx, a, incoming, time.Now())
+	if err != nil {
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "failed", "failed", err)
+		return err
+	}
+	if reason != "" {
+		m.logReplyDecision(ctx, a, incoming, replyDecision{}, "skipped", reason, nil)
+		return nil
+	}
+	written := 0
+	defer func() {
+		// Keep successful segments reserved even if a later segment fails. A
+		// replay must never resend the already written prefix of a reply.
+		m.finishReplyClaim(a, claim, written > 0)
+	}()
 	reply := m.matchReply(ctx, a, incoming)
 	if reply.Text == "" && reply.ImageURL == "" && len(reply.RawPayload) == 0 {
+		m.logReplyDecision(ctx, a, incoming, reply, "skipped", firstNonempty(reply.Reason, "no_rule_matched"), nil)
+		return nil
+	}
+	pending := []*replySendReceipt{}
+	watching := false
+	defer func() {
+		if !watching {
+			for _, receipt := range pending {
+				receipt.close()
+			}
+		}
+	}()
+	send := func(payload []byte) error {
+		if receipt := m.trackReplySend(a.AccountID, payload); receipt != nil {
+			pending = append(pending, receipt)
+		}
+		if err := write(websocket.TextMessage, payload); err != nil {
+			m.logReplyDecision(ctx, a, incoming, reply, "failed", "send_failed", err)
+			return err
+		}
+		written++
 		return nil
 	}
 	for _, segment := range replySegments(reply.Text) {
 		payload, _ := TextMessage(incoming.ChatID, incoming.SenderID, uid, segment)
-		if err := write(websocket.TextMessage, payload); err != nil {
+		if err := send(payload); err != nil {
 			return err
 		}
 	}
 	if reply.ImageURL != "" {
 		payload, _ := ImageMessage(incoming.ChatID, incoming.SenderID, uid, reply.ImageURL, 0, 0)
-		if err := write(websocket.TextMessage, payload); err != nil {
+		if err := send(payload); err != nil {
 			return err
 		}
 	}
 	if len(reply.RawPayload) > 0 {
-		if err := write(websocket.TextMessage, reply.RawPayload); err != nil {
+		if err := send(reply.RawPayload); err != nil {
 			return err
 		}
 	}
-	if reply.RecordOnce {
-		_, _ = m.db.ExecContext(ctx, `INSERT OR IGNORE INTO default_reply_records(owner_id,account_id,item_id,user_id) VALUES(?,?,?,?)`, a.OwnerID, a.AccountID, reply.RecordItemID, incoming.SenderID)
+	if written == 0 {
+		m.logReplyDecision(ctx, a, incoming, reply, "skipped", "empty_reply", nil)
+		return nil
 	}
-	logData, _ := json.Marshal(map[string]any{"status": "sent", "image_url": reply.ImageURL, "external_contact": len(reply.RawPayload) > 0, "default_reply_item_id": reply.RecordItemID, "reply_once": reply.RecordOnce})
-	_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'auto_reply',?,?,?)`, a.OwnerID, a.AccountID, reply.Text, string(logData))
+	var onceRecordID int64
+	if reply.RecordOnce && written > 0 {
+		if result, err := m.db.ExecContext(ctx, `INSERT OR IGNORE INTO default_reply_records(owner_id,account_id,item_id,user_id) VALUES(?,?,?,?)`, a.OwnerID, a.AccountID, reply.RecordItemID, incoming.SenderID); err == nil {
+			if count, _ := result.RowsAffected(); count == 1 {
+				onceRecordID, _ = result.LastInsertId()
+			}
+		}
+	}
+	logID := m.logReplyDecision(ctx, a, incoming, reply, "sent", "reply_sent", nil)
+	if len(pending) > 0 {
+		watching = true
+		go m.watchReplySend(ctx, a, claim, logID, onceRecordID, written, pending)
+	}
 	return nil
 }
 
@@ -499,7 +582,7 @@ func replySegments(text string) []string {
 
 func responseMID(value map[string]any) string {
 	if headers, ok := value["headers"].(map[string]any); ok {
-		return strings.TrimSpace(fmt.Sprint(headers["mid"]))
+		return strings.TrimSpace(text(headers["mid"]))
 	}
 	return ""
 }
@@ -747,8 +830,7 @@ func orderStatusFromMessage(message string) string {
 }
 
 func isSystemNotice(v Incoming) bool {
-	name := strings.TrimSpace(v.SenderName)
-	return name == "交易消息" || name == "系统消息" || name == "闲鱼消息"
+	return isAutoReplySystemNotice(v)
 }
 
 // persistOrderEvent mirrors the original websocket service's card-message
@@ -787,184 +869,31 @@ func (m *Manager) persistOrderEvent(ctx context.Context, a Account, v Incoming) 
 	}
 }
 
-type deliveryCard struct {
-	ID                           int64
-	Content, Original, Remaining string
-	Consumable                   bool
-}
+type deliveryCard struct{ ID int64 }
 
 func (m *Manager) autoDeliver(ctx context.Context, a Account, orderNo string, v Incoming) {
-	m.deliveryMu.Lock()
-	defer m.deliveryMu.Unlock()
-	var status, itemID, buyerID, raw string
-	if m.db.QueryRowContext(ctx, `SELECT COALESCE(status,''),COALESCE(item_id,''),COALESCE(buyer_id,''),data FROM xy_orders WHERE owner_id=? AND account_id=? AND order_no=?`, a.OwnerID, a.AccountID, orderNo).Scan(&status, &itemID, &buyerID, &raw) != nil {
-		return
+	result := m.DeliverOrder(ctx, DeliveryRequest{OwnerID: a.OwnerID, AccountID: a.AccountID, OrderNo: orderNo, ChatID: v.ChatID, Mode: "auto"})
+	if result.Success && !result.Skipped {
+		data, _ := json.Marshal(map[string]any{"order_no": orderNo, "confirmed": result.Confirmed, "quantity_sent": result.Quantity, "send_status": "success"})
+		_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'auto_delivery',?,'自动发货成功',?)`, a.OwnerID, a.AccountID, string(data))
 	}
-	if strings.EqualFold(status, "shipped") || strings.EqualFold(status, "completed") {
-		return
-	}
-	deliveryState := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &deliveryState)
-	if boolSetting(deliveryState, "auto_delivered") || boolSetting(deliveryState, "card_only_delivered") {
-		return
-	}
-	if a.DeliveryDisabled || itemID == "" || buyerID == "" || v.ChatID == "" {
-		m.recordDeliveryFailure(ctx, a, orderNo, "账号已禁用自动发货，或订单缺少商品、买家、会话信息")
-		return
-	}
-	card, err := m.takeDeliveryCard(ctx, a.OwnerID, a.AccountID, itemID, raw)
-	if err != nil {
-		m.recordDeliveryFailure(ctx, a, orderNo, err.Error())
-		return
-	}
-	confirmFirst := a.AutoConfirm && a.ConfirmBeforeSend && !a.OnlySendCard
-	if confirmFirst {
-		if err = m.confirmDelivery(ctx, a, orderNo, itemID, buyerID, raw); err != nil {
-			m.restoreDeliveryCard(ctx, card)
-			m.recordDeliveryFailure(ctx, a, orderNo, err.Error())
-			return
-		}
-	}
-	if _, err = m.SendText(ctx, a.AccountID, v.ChatID, buyerID, card.Content); err != nil {
-		m.restoreDeliveryCard(ctx, card)
-		m.recordDeliveryFailure(ctx, a, orderNo, "发货消息发送失败: "+err.Error())
-		return
-	}
-	if a.AutoConfirm && !a.OnlySendCard && !confirmFirst {
-		if err = m.confirmDelivery(ctx, a, orderNo, itemID, buyerID, raw); err != nil {
-			m.recordDeliveryFailure(ctx, a, orderNo, "卡券已发送，但确认发货失败: "+err.Error())
-			return
-		}
-	}
-	data := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &data)
-	data["delivery_content"] = card.Content
-	data["delivery_fail_reason"] = ""
-	data["auto_delivered"] = true
-	if a.OnlySendCard {
-		data["card_only_delivered"] = true
-	}
-	encoded, _ := json.Marshal(data)
-	nextStatus := "shipped"
-	if a.OnlySendCard || !a.AutoConfirm {
-		nextStatus = status
-	}
-	_, _ = m.db.ExecContext(ctx, `UPDATE xy_orders SET status=?,delivery_method='auto',data=?,updated_at=CURRENT_TIMESTAMP WHERE owner_id=? AND order_no=?`, nextStatus, string(encoded), a.OwnerID, orderNo)
-	_, _ = m.db.ExecContext(ctx, `UPDATE cards SET data=json_set(data,'$.delivery_count',COALESCE(json_extract(data,'$.delivery_count'),0)+1),updated_at=CURRENT_TIMESTAMP WHERE id=?`, card.ID)
-	event, _ := json.Marshal(map[string]any{"order_no": orderNo, "card_id": card.ID, "confirmed": a.AutoConfirm && !a.OnlySendCard})
-	_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'auto_delivery',?,'自动发货成功',?)`, a.OwnerID, a.AccountID, string(event))
 }
 
-// Redeliver retries the same idempotent delivery path used by realtime paid
-// messages. It is called by the monolith scheduler for messages missed while
-// an account was disconnected.
 func (m *Manager) Redeliver(ctx context.Context, orderNo string) error {
-	var ownerID int64
-	var accountID, buyerID, raw string
-	if err := m.db.QueryRowContext(ctx, `SELECT owner_id,COALESCE(account_id,''),COALESCE(buyer_id,''),data FROM xy_orders WHERE order_no=?`, orderNo).Scan(&ownerID, &accountID, &buyerID, &raw); err != nil {
+	var owner int64
+	var account string
+	if err := m.db.QueryRowContext(ctx, `SELECT owner_id,COALESCE(account_id,'') FROM xy_orders WHERE order_no=?`, orderNo).Scan(&owner, &account); err != nil {
 		return errors.New("订单不存在")
 	}
-	var a Account
-	if err := m.db.QueryRowContext(ctx, `SELECT id,owner_id,account_id,cookie,COALESCE(proxy_type,'none'),COALESCE(proxy_host,''),proxy_port,proxy_user,proxy_pass,auto_confirm,confirm_before_send,send_before_confirm,only_send_card,delivery_disabled FROM xy_accounts WHERE owner_id=? AND account_id=? AND status='active'`, ownerID, accountID).Scan(&a.ID, &a.OwnerID, &a.AccountID, &a.Cookie, &a.ProxyType, &a.ProxyHost, &a.ProxyPort, &a.ProxyUser, &a.ProxyPass, &a.AutoConfirm, &a.ConfirmBeforeSend, &a.SendBeforeConfirm, &a.OnlySendCard, &a.DeliveryDisabled); err != nil {
-		return errors.New("账号不存在或未启用")
-	}
-	data := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &data)
-	if boolSetting(data, "auto_delivered") || boolSetting(data, "card_only_delivered") {
-		return nil
-	}
-	chatID, err := EnsureOrderChat(ctx, m.db, ownerID, accountID, orderNo, m.CreateChat)
-	if err != nil {
-		m.recordDeliveryFailure(ctx, a, orderNo, err.Error())
-		return err
-	}
-	m.autoDeliver(ctx, a, orderNo, Incoming{AccountID: accountID, SenderID: buyerID, ChatID: chatID, ReceivedAt: time.Now()})
-	var updated string
-	_ = m.db.QueryRowContext(ctx, `SELECT data FROM xy_orders WHERE order_no=?`, orderNo).Scan(&updated)
-	state := map[string]any{}
-	_ = json.Unmarshal([]byte(updated), &state)
-	if boolSetting(state, "auto_delivered", "card_only_delivered") {
-		return nil
-	}
-	if reason := stringSetting(state, "delivery_fail_reason"); reason != "" {
-		return errors.New(reason)
-	}
-	return errors.New("补发未完成")
-}
-
-func (m *Manager) takeDeliveryCard(ctx context.Context, ownerID int64, accountID, itemID, orderData string) (deliveryCard, error) {
-	var c deliveryCard
-	id, typ, data, err := SelectDeliveryCard(ctx, m.db, ownerID, accountID, itemID, orderData)
-	if err != nil {
-		return c, err
-	}
-	c.ID = id
-	values := map[string]any{}
-	_ = json.Unmarshal([]byte(data), &values)
-	switch typ {
-	case "text":
-		c.Content = strings.TrimSpace(firstNonempty(stringSetting(values, "text_content"), stringSetting(values, "content")))
-		if c.Content == "" {
-			return c, errors.New("文本卡券内容为空")
-		}
-	case "data":
-		lines := nonemptyDeliveryLines(firstNonempty(stringSetting(values, "data_content"), stringSetting(values, "content")))
-		if len(lines) == 0 {
-			return c, errors.New("卡密库存不足")
-		}
-		c.Content, c.Consumable, c.Original = lines[0], true, data
-		values["data_content"] = strings.Join(lines[1:], "\n")
-		b, _ := json.Marshal(values)
-		c.Remaining = string(b)
-		res, e := m.db.ExecContext(ctx, `UPDATE cards SET data=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND data=?`, c.Remaining, c.ID, c.Original)
-		if e != nil {
-			return c, e
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return c, errors.New("卡密库存状态已变化")
-		}
-	default:
-		return c, errors.New("自动发货当前仅支持文本或卡密卡券")
-	}
-	return c, nil
-}
-func (m *Manager) restoreDeliveryCard(ctx context.Context, c deliveryCard) {
-	if c.Consumable {
-		_, _ = m.db.ExecContext(ctx, `UPDATE cards SET data=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND data=?`, c.Original, c.ID, c.Remaining)
-	}
-}
-func (m *Manager) confirmDelivery(ctx context.Context, a Account, orderNo, itemID, buyerID, raw string) error {
-	data := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &data)
-	api := "mtop.taobao.idle.logistic.consign.dummy"
-	payload := map[string]any{"orderId": orderNo, "tradeText": "", "picList": []any{}, "newUnconsign": true}
-	if boolSetting(data, "is_bargain") {
-		api = "mtop.idle.groupon.activity.seller.freeshipping"
-		payload = map[string]any{"bizOrderId": orderNo, "itemId": json.Number(itemID), "buyerId": json.Number(buyerID)}
-	}
-	res := MTOPCall(ctx, MTOPOptions{API: api, Version: "1.0", Cookie: a.Cookie, Proxy: func() string {
-		if p := proxyURL(a); p != nil {
-			return p.String()
-		}
-		return ""
-	}(), Data: payload})
-	if res.Cookie != "" && res.Cookie != a.Cookie {
-		_, _ = m.db.ExecContext(ctx, `UPDATE xy_accounts SET cookie=?,last_refresh_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?`, res.Cookie, a.ID)
-	}
-	if !res.Success && !strings.Contains(res.Error, "ORDER_ALREADY_DELIVERY") && !strings.Contains(res.Error, "已发货成功") {
-		return errors.New(firstNonempty(res.Error, "确认发货失败"))
+	result := m.DeliverOrder(ctx, DeliveryRequest{OwnerID: owner, AccountID: account, OrderNo: orderNo, Mode: "scheduled"})
+	if result.Error != "" {
+		return errors.New(result.Error)
 	}
 	return nil
 }
+
 func (m *Manager) recordDeliveryFailure(ctx context.Context, a Account, orderNo, reason string) {
-	var raw string
-	_ = m.db.QueryRowContext(ctx, `SELECT data FROM xy_orders WHERE owner_id=? AND order_no=?`, a.OwnerID, orderNo).Scan(&raw)
-	data := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &data)
-	data["delivery_fail_reason"] = reason
-	b, _ := json.Marshal(data)
-	_, _ = m.db.ExecContext(ctx, `UPDATE xy_orders SET data=?,updated_at=CURRENT_TIMESTAMP WHERE owner_id=? AND order_no=?`, string(b), a.OwnerID, orderNo)
+	_, _ = m.db.ExecContext(ctx, `UPDATE xy_orders SET data=json_set(COALESCE(data,'{}'),'$.delivery_fail_reason',?),updated_at=CURRENT_TIMESTAMP WHERE owner_id=? AND account_id=? AND order_no=?`, reason, a.OwnerID, a.AccountID, orderNo)
 	event, _ := json.Marshal(map[string]any{"order_no": orderNo, "error": reason})
 	_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,level,message,data) VALUES(?,'auto_delivery',?,'ERROR',?,?)`, a.OwnerID, a.AccountID, reason, string(event))
 }
@@ -1000,6 +929,10 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 				continue
 			}
 			if matchesKeyword(v.Text, k) {
+				ruleType := "keyword_common"
+				if item != "" {
+					ruleType = "keyword_item"
+				}
 				switch typ {
 				case "image":
 					extra := map[string]any{}
@@ -1008,17 +941,17 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 					if imageURL == "" {
 						imageURL = strings.TrimSpace(reply)
 					}
-					return replyDecision{ImageURL: imageURL}
+					return replyDecision{ImageURL: imageURL, RuleType: ruleType}
 				case "text", "":
-					return replyDecision{Text: reply}
+					return replyDecision{Text: reply, RuleType: ruleType}
 				default:
-					return replyDecision{Suppress: true}
+					return replyDecision{Suppress: true, Reason: "empty_reply", RuleType: ruleType}
 				}
 			}
 		}
 	}
 	if reply := m.aiReply(ctx, a, v); reply != "" {
-		return replyDecision{Text: reply}
+		return replyDecision{Text: reply, RuleType: "ai"}
 	}
 	if v.ItemID != "" {
 		var raw string
@@ -1027,6 +960,7 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 			_ = json.Unmarshal([]byte(raw), &item)
 			if settings, ok := item["default_reply"].(map[string]any); ok {
 				if decision := m.defaultReplyDecision(ctx, a, v, settings, v.ItemID); decision.Text != "" || decision.ImageURL != "" || len(decision.RawPayload) > 0 || decision.Suppress {
+					decision.RuleType = "default_item"
 					return decision
 				}
 			}
@@ -1042,7 +976,9 @@ func (m *Manager) matchReply(ctx context.Context, a Account, v Incoming) replyDe
 	if stringSetting(settings, "reply_content") == "" && legacy != "" {
 		settings["reply_content"] = legacy
 	}
-	return m.defaultReplyDecision(ctx, a, v, settings, "")
+	decision := m.defaultReplyDecision(ctx, a, v, settings, "")
+	decision.RuleType = "default_account"
+	return decision
 }
 
 func (m *Manager) defaultReplyDecision(ctx context.Context, a Account, v Incoming, settings map[string]any, itemID string) replyDecision {
@@ -1058,7 +994,7 @@ func (m *Manager) defaultReplyDecision(ctx context.Context, a Account, v Incomin
 		var exists int
 		_ = m.db.QueryRowContext(ctx, `SELECT count(*) FROM default_reply_records WHERE owner_id=? AND account_id=? AND item_id=? AND user_id=?`, a.OwnerID, a.AccountID, itemID, v.SenderID).Scan(&exists)
 		if exists > 0 {
-			return replyDecision{Suppress: true}
+			return replyDecision{Suppress: true, Reason: "default_reply_once"}
 		}
 	}
 	text := ""
@@ -1348,12 +1284,19 @@ func ParseIncomingMany(account string, raw []byte) []Incoming {
 					if err != nil {
 						continue
 					}
-					decoded, err := decodeMessagePack(packed)
-					if err != nil {
-						continue
+					var decoded any
+					if json.Unmarshal(packed, &decoded) != nil {
+						decoded, err = decodeMessagePack(packed)
+						if err != nil {
+							continue
+						}
 					}
 					if candidate := object(decoded); candidate != nil {
-						if incoming, ok := parseIncomingObject(account, candidate, raw); ok {
+						decodedRaw, err := json.Marshal(candidate)
+						if err != nil {
+							continue
+						}
+						if incoming, ok := parseIncomingObject(account, candidate, decodedRaw); ok {
 							result = append(result, incoming)
 						}
 					}
@@ -1381,18 +1324,24 @@ func parseIncomingObject(account string, root map[string]any, raw []byte) (Incom
 	}
 	ten := object(one["10"])
 	v := Incoming{AccountID: account, Raw: append([]byte(nil), raw...), ReceivedAt: time.Now(), Type: "text"}
-	v.ChatID = trimGoofish(firstNonempty(text(one["3"]), text(one["2"])))
+	// Field 2 is the conversation; field 3 is the server message ID.
+	v.ChatID = trimGoofish(text(one["2"]))
+	v.MessageID = incomingMessageID(one, ten)
+	if millis, err := strconv.ParseInt(text(one["5"]), 10, 64); err == nil && millis > 0 {
+		v.SentAt = time.UnixMilli(millis)
+	}
 	if ten != nil {
-		v.SenderID = text(ten["senderUserId"])
+		v.SenderID = trimGoofish(text(ten["senderUserId"]))
 		v.SenderName = text(ten["senderNick"])
 		if v.SenderName == "" {
 			v.SenderName = text(ten["reminderTitle"])
 		}
 		v.Text = text(ten["reminderContent"])
 		v.ItemID = itemID(ten)
-		if sid := fieldQueryValue(ten, "sid"); sid != "" {
-			v.ChatID = sid
+		if v.ChatID == "" {
+			v.ChatID = trimGoofish(fieldQueryValue(ten, "sid"))
 		}
+		v.System = stringSetting(object(ten["extJson"]), "msgArg1") == "MsgTips"
 	} else {
 		sender := object(one["1"])
 		if sender != nil {
@@ -1400,16 +1349,20 @@ func parseIncomingObject(account string, root map[string]any, raw []byte) (Incom
 		}
 		v.SenderName = "系统"
 	}
+	if v.SenderID == "" {
+		v.SenderID = trimGoofish(text(object(one["1"])["1"]))
+	}
 	six := object(one["6"])
 	three := object(nil)
 	if six != nil {
 		three = object(six["3"])
 	}
 	if three != nil {
-		if c := decodeContent(text(three["5"])); c != nil {
-			applyContent(&v, c)
-		} else if c := decodeContent(text(three["1"])); c != nil {
-			applyContent(&v, c)
+		for _, key := range []string{"5", "1"} {
+			if c := decodeContent(text(three[key])); isMessageContent(c) {
+				applyContent(&v, c)
+				break
+			}
 		}
 		if v.Text == "" {
 			v.Text = text(three["2"])
@@ -1455,7 +1408,9 @@ func text(v any) string {
 	}
 	return fmt.Sprint(v)
 }
-func trimGoofish(v string) string { return strings.Split(v, "@")[0] }
+func trimGoofish(v string) string {
+	return strings.TrimSpace(strings.Split(strings.TrimSpace(v), "@")[0])
+}
 func decodeContent(v string) map[string]any {
 	if v == "" {
 		return nil
@@ -1471,6 +1426,11 @@ func decodeContent(v string) map[string]any {
 	return nil
 }
 func applyContent(v *Incoming, c map[string]any) {
+	if c["dxCard"] != nil {
+		v.Type = "card"
+		v.System = true
+		return
+	}
 	ct := int64(0)
 	switch x := c["contentType"].(type) {
 	case float64:

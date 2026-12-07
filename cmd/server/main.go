@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/zhinianboke/xianyu-auto-go/internal/auth"
 	"github.com/zhinianboke/xianyu-auto-go/internal/config"
 	"github.com/zhinianboke/xianyu-auto-go/internal/database"
+	"github.com/zhinianboke/xianyu-auto-go/internal/observability"
 	"github.com/zhinianboke/xianyu-auto-go/internal/proxy"
 	"github.com/zhinianboke/xianyu-auto-go/internal/scheduler"
 	"github.com/zhinianboke/xianyu-auto-go/internal/xianyu"
@@ -25,6 +27,13 @@ import (
 func main() {
 	cfg := config.Load()
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	runtimeLogs, err := observability.New(filepath.Join(cfg.DataDir, "logs"), os.Stdout)
+	if err != nil {
+		log.Error("initialize runtime logging", "error", err)
+		os.Exit(1)
+	}
+	defer runtimeLogs.Close()
+	log = runtimeLogs.Logger()
 	db, err := database.Open(cfg.Database)
 	if err != nil {
 		log.Error("database", "error", err)
@@ -60,17 +69,31 @@ func main() {
 		os.Exit(1)
 	}
 	app := api.New(db, cfg, log)
+	app.SetRuntimeLogs(runtimeLogs)
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
+	if err := app.RecoverBackupDeletions(rootCtx); err != nil {
+		log.Error("recover backup deletion", "error", err)
+		os.Exit(1)
+	}
+	go runtimeLogs.Sync(rootCtx, db)
 	xy := xianyu.NewManager(db, log, func(msg xianyu.Incoming) { app.Broadcast(msg.AccountID, incomingChatPush(msg)) })
+	ratings := xianyu.NewRatingService(db, log, nil)
+	ratings.SetChatTransport(xy.CreateChat, xy.SendRatingText)
+	xy.SetRatingService(ratings)
+	app.SetRatingService(ratings)
 	app.SetOnlineChecker(xy.Online)
 	app.SetChatSender(xy.SendText)
+	app.SetOrderDeliverer(xy.DeliverOrder)
+	xy.SetDeliveryDataDir(cfg.DataDir)
+	xy.SetDeliverySessionRecovery(app.RecoverDeliverySession)
 	app.SetChatCreator(xy.CreateChat)
 	app.SetChatRecaller(xy.RecallMessage)
 	app.SetChatImageSender(xy.SendImage)
 	app.SetAccountRestarter(xy.Restart)
 	go xy.Run(rootCtx)
 	jobs := scheduler.New(db, log)
+	jobs.SetRatingService(ratings)
 	jobs.SetRedelivery(xy.Redeliver)
 	jobs.SetPublisher(app.ExecuteScheduledPublish)
 	jobs.SetCookieRenewer(app.ExecuteScheduledCookieRenewal)

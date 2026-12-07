@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
@@ -58,6 +57,9 @@ func (s *Server) autoRateBatch(w http.ResponseWriter, r *http.Request) {
 			details = append(details, result)
 			continue
 		}
+		if res.Cookie != "" {
+			account.Cookie = res.Cookie
+		}
 		result["total_pending"] = len(items)
 		rated, failed := 0, 0
 		for index, item := range items {
@@ -67,7 +69,7 @@ func (s *Server) autoRateBatch(w http.ResponseWriter, r *http.Request) {
 				failed++
 				continue
 			}
-			rate := xianyu.MTOPCall(r.Context(), xianyu.MTOPOptions{API: "mtop.taobao.idle.rate.create", Version: "4.0", Cookie: account.Cookie, Proxy: accountProxy(account), Data: map[string]any{"tradeId": orderID, "rate": 1, "feedback": feedback, "createOrAppend": 0}})
+			rate := s.callOrderMTOP(r.Context(), xianyu.MTOPOptions{API: "mtop.taobao.idle.rate.create", Version: "4.0", Cookie: account.Cookie, Proxy: accountProxy(account), Data: map[string]any{"tradeId": orderID, "rate": 1, "feedback": feedback, "createOrAppend": 0}})
 			if rate.Cookie != "" && rate.Cookie != account.Cookie {
 				account.Cookie = rate.Cookie
 				_, _ = s.db.ExecContext(r.Context(), `UPDATE xy_accounts SET cookie=?,last_refresh_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?`, rate.Cookie, account.ID)
@@ -75,6 +77,11 @@ func (s *Server) autoRateBatch(w http.ResponseWriter, r *http.Request) {
 			if rate.Success {
 				rated++
 				s.markOrderRated(r, account.OwnerID, orderID)
+				if s.ratings != nil {
+					if err := s.ratings.SendThanks(r.Context(), xianyu.Account{ID: account.ID, OwnerID: account.OwnerID, AccountID: account.AccountID, Cookie: account.Cookie}, orderID, ""); err != nil && s.log != nil {
+						s.log.Warn("post-rating message failed", "order", orderID, "error", err)
+					}
+				}
 			} else {
 				failed++
 			}
@@ -143,7 +150,7 @@ func (s *Server) rateFeedback(r *http.Request, cfg map[string]any) string {
 	return strings.TrimSpace(string(body))
 }
 func (s *Server) pendingRateItems(r *http.Request, a platformAccount) ([]map[string]any, xianyu.MTOPResult) {
-	res := xianyu.MTOPCall(r.Context(), xianyu.MTOPOptions{API: "mtop.taobao.idle.merchant.rate.list", Version: "1.0", Cookie: a.Cookie, Proxy: accountProxy(a), Origin: "https://seller.goofish.com", Referer: "https://seller.goofish.com/?site=COMMONPRO", Data: map[string]any{"pageNumber": 1, "rowsPerPage": 100, "queryType": "ORDER", "rateSearchParam": map[string]any{"sellerRateStatus": "5"}}, ExtraParams: map[string]string{"type": "json", "valueType": "string"}})
+	res := s.callOrderMTOP(r.Context(), xianyu.MTOPOptions{API: "mtop.taobao.idle.merchant.rate.list", Version: "1.0", Cookie: a.Cookie, Proxy: accountProxy(a), Origin: "https://seller.goofish.com", Referer: "https://seller.goofish.com/?site=COMMONPRO", Data: map[string]any{"pageNumber": 1, "rowsPerPage": 100, "queryType": "ORDER", "rateSearchParam": map[string]any{"sellerRateStatus": "5"}}, ExtraParams: map[string]string{"type": "json", "valueType": "string"}})
 	if res.Cookie != "" && res.Cookie != a.Cookie {
 		_, _ = s.db.ExecContext(r.Context(), `UPDATE xy_accounts SET cookie=?,last_refresh_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?`, res.Cookie, a.ID)
 	}
@@ -162,13 +169,5 @@ func (s *Server) pendingRateItems(r *http.Request, a platformAccount) ([]map[str
 	return items, res
 }
 func (s *Server) markOrderRated(r *http.Request, owner int64, order string) {
-	var raw string
-	if s.db.QueryRowContext(r.Context(), `SELECT data FROM xy_orders WHERE owner_id=? AND order_no=?`, owner, order).Scan(&raw) != nil {
-		return
-	}
-	m := map[string]any{}
-	mergeJSON(m, raw)
-	m["is_rated"] = true
-	b, _ := json.Marshal(m)
-	_, _ = s.db.ExecContext(r.Context(), `UPDATE xy_orders SET data=?,updated_at=CURRENT_TIMESTAMP WHERE owner_id=? AND order_no=?`, string(b), owner, order)
+	_, _ = s.db.ExecContext(r.Context(), `UPDATE xy_orders SET data=json_set(COALESCE(data,'{}'),'$.is_rated',json('true')),updated_at=CURRENT_TIMESTAMP WHERE owner_id=? AND order_no=?`, owner, order)
 }

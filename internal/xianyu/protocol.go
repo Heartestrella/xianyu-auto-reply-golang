@@ -27,7 +27,7 @@ func Sign(timestamp, token, data string) string {
 	sum := md5.Sum([]byte(token + "&" + timestamp + "&34839810&" + data))
 	return hex.EncodeToString(sum[:])
 }
-func Mid() string  { return fmt.Sprintf("%d%d 0", rand.IntN(1000), time.Now().UnixMilli()) }
+func Mid() string  { return fmt.Sprintf("%d%d 0", rand.Uint64(), time.Now().UnixMilli()) }
 func UUID() string { return fmt.Sprintf("-%d1", time.Now().UnixMilli()) }
 func DeviceID(userID string) string {
 	const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -63,6 +63,26 @@ func Sync() []byte {
 	v := map[string]any{"lwp": "/r/SyncStatus/ackDiff", "headers": map[string]any{"mid": Mid()}, "body": []any{map[string]any{"pipeline": "sync", "tooLong2Tag": "PNM,1", "channel": "sync", "topic": "sync", "highPts": 0, "pts": now * 1000, "seq": 0, "timestamp": now}}}
 	b, _ := json.Marshal(v)
 	return b
+}
+
+// PushAcknowledgement acknowledges server requests, never RPC responses or
+// other acknowledgements. Without it the server can replay pushes/disconnect.
+func PushAcknowledgement(frame map[string]any) []byte {
+	if frame["code"] != nil || text(frame["lwp"]) == "" {
+		return nil
+	}
+	headers := object(frame["headers"])
+	if text(headers["mid"]) == "" {
+		return nil
+	}
+	ackHeaders := map[string]any{"mid": headers["mid"], "sid": firstNonempty(text(headers["sid"]), "")}
+	for _, key := range []string{"app-key", "ua", "dt"} {
+		if value := headers[key]; value != nil {
+			ackHeaders[key] = value
+		}
+	}
+	payload, _ := json.Marshal(map[string]any{"code": 200, "headers": ackHeaders})
+	return payload
 }
 func TextMessage(chatID, toUserID, myID, text string) ([]byte, string) {
 	content, _ := json.Marshal(map[string]any{"contentType": 1, "text": map[string]string{"text": text}})
