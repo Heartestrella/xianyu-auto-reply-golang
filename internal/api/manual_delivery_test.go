@@ -17,6 +17,7 @@ func TestManualDeliveryRepairsPlaceholderBeforeSelectingCards(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	_, _ = db.Exec(`INSERT INTO xy_catalog_items(owner_id,account_id,item_id,data) VALUES(1,'a','item','{}')`)
 	_, err = db.Exec(`INSERT INTO xy_accounts(owner_id,account_id,cookie) VALUES(1,'a','unb=123'); INSERT INTO xy_orders(owner_id,account_id,order_no,item_id,buyer_id,status,data) VALUES(1,'a','order','item','buyer','pending_ship','{"chat_id":"FAILED_buyer"}')`)
 	if err != nil {
 		t.Fatal(err)

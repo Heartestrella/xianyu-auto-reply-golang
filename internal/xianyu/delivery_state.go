@@ -2,7 +2,6 @@ package xianyu
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 )
 
@@ -27,25 +26,6 @@ func deliveryAttemptError(data map[string]any) error {
 	return nil
 }
 
-func (m *Manager) prepareDeliverySend(ctx context.Context, a Account, order string, card deliveryCard, confirmed bool) error {
-	snapshot, _ := json.Marshal(map[string]any{"delivery_incomplete": true, "delivery_configuration_changed": false, "platform_shipping_confirmed": confirmed, "message": "卡券已取出，发送结果待核对"})
-	res, err := m.db.ExecContext(ctx, `UPDATE xy_orders SET delivery_method='auto',data=json_set(COALESCE(data,'{}'),
-	 '$.delivery_content',?,'$.delivery_card_id',?,'$.card_only_delivered',json('true'),
-	 '$.delivery_send_in_progress',json('true'),'$.delivery_result',json(?)),updated_at=CURRENT_TIMESTAMP
-	 WHERE owner_id=? AND account_id=? AND order_no=?
-	 AND COALESCE(json_extract(data,'$.auto_delivered'),0)=0
-	 AND COALESCE(json_extract(data,'$.card_only_delivered'),0)=0
-	 AND COALESCE(json_extract(data,'$.delivery_card_sent'),0)=0
-	 AND COALESCE(json_extract(data,'$.delivery_send_in_progress'),0)=0`, card.Content, card.ID, string(snapshot), a.OwnerID, a.AccountID, order)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return errors.New("订单发货状态已变化，本次未重复发送")
-	}
-	return nil
-}
-
 func (m *Manager) markDeliveryCardSent(ctx context.Context, a Account, order string, card deliveryCard) error {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -61,26 +41,8 @@ func (m *Manager) markDeliveryCardSent(ctx context.Context, a Account, order str
 	if n, _ := res.RowsAffected(); n != 1 {
 		return errors.New("卡券发送状态保存失败，请人工核对")
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE cards SET data=json_set(data,'$.delivery_count',COALESCE(json_extract(data,'$.delivery_count'),0)+1),updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?`, card.ID, a.OwnerID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE cards SET data=json_set(data,'$.delivery_count',COALESCE(json_extract(data,'$.delivery_count'),0)+COALESCE((SELECT json_extract(data,'$.delivery_result.quantity_prepared') FROM xy_orders WHERE owner_id=? AND account_id=? AND order_no=?),1)),updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?`, a.OwnerID, a.AccountID, order, card.ID, a.OwnerID); err != nil {
 		return err
 	}
 	return tx.Commit()
-}
-
-func (m *Manager) finishDelivery(ctx context.Context, a Account, order, previousStatus string) error {
-	confirmed := a.AutoConfirm && !a.OnlySendCard
-	status := previousStatus
-	if confirmed {
-		status = "shipped"
-	}
-	message := ""
-	if !confirmed && !a.OnlySendCard {
-		message = "卡券已发送，请手动确认平台发货"
-	}
-	snapshot, _ := json.Marshal(map[string]any{"delivery_incomplete": message != "", "delivery_configuration_changed": false, "platform_shipping_confirmed": confirmed, "message": message})
-	only, _ := json.Marshal(a.OnlySendCard)
-	_, err := m.db.ExecContext(ctx, `UPDATE xy_orders SET status=?,delivery_method='auto',data=json_set(data,
-	 '$.delivery_fail_reason',?,'$.auto_delivered',json('true'),'$.card_only_delivered',json(?),
-	 '$.delivery_result',json(?)),updated_at=CURRENT_TIMESTAMP WHERE owner_id=? AND account_id=? AND order_no=?`, status, message, string(only), string(snapshot), a.OwnerID, a.AccountID, order)
-	return err
 }

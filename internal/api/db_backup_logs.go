@@ -13,10 +13,13 @@ import (
 )
 
 func (s *Server) locateBackup(name string, recorded sql.NullString) string {
+	return locateBackupIn(s.backupDirectory(), name, recorded)
+}
+func locateBackupIn(directory, name string, recorded sql.NullString) string {
 	if name == "" || filepath.Base(name) != name {
 		return ""
 	}
-	root, _ := filepath.Abs(s.backupDirectory())
+	root, _ := filepath.Abs(directory)
 	candidates := []string{filepath.Join(root, name)}
 	if recorded.Valid {
 		candidates = append(candidates, recorded.String)
@@ -30,7 +33,10 @@ func (s *Server) locateBackup(name string, recorded sql.NullString) string {
 		if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
-		if st, e := os.Stat(abs); e == nil && !st.IsDir() {
+		if filepath.Base(abs) != name {
+			continue
+		}
+		if st, e := os.Lstat(abs); e == nil && st.Mode().IsRegular() {
 			return abs
 		}
 	}
@@ -63,6 +69,7 @@ func (s *Server) dbBackupLogs(w http.ResponseWriter, r *http.Request) {
 	var total int
 	_ = s.db.QueryRowContext(r.Context(), `SELECT count(*) FROM xy_db_backup_log WHERE `+where, args...).Scan(&total)
 	args = append(args, limit, offset)
+	directory := s.backupDirectory()
 	rows, e := s.db.QueryContext(r.Context(), `SELECT id,status,file_name,file_path,file_size,table_count,total_rows,duration_ms,error_message,created_at FROM xy_db_backup_log WHERE `+where+` ORDER BY created_at DESC LIMIT ? OFFSET ?`, args...)
 	if e != nil {
 		write(w, 200, map[string]any{"success": false, "message": "加载数据库备份日志失败: " + e.Error(), "data": []any{}, "total": 0, "limit": limit, "offset": offset})
@@ -76,7 +83,7 @@ func (s *Server) dbBackupLogs(w http.ResponseWriter, r *http.Request) {
 		var name, path, errorMessage sql.NullString
 		var size, tables, totalRows, duration sql.NullInt64
 		_ = rows.Scan(&id, &status, &name, &path, &size, &tables, &totalRows, &duration, &errorMessage, &created)
-		items = append(items, map[string]any{"id": id, "status": status, "file_name": nullText(name), "file_path": nullText(path), "file_size": nullable(size), "table_count": nullable(tables), "total_rows": nullable(totalRows), "duration_ms": nullable(duration), "error_message": nullText(errorMessage), "downloadable": s.locateBackup(name.String, path) != "", "created_at": created})
+		items = append(items, map[string]any{"id": id, "status": status, "file_name": nullText(name), "file_path": nullText(path), "file_size": nullable(size), "table_count": nullable(tables), "total_rows": nullable(totalRows), "duration_ms": nullable(duration), "error_message": nullText(errorMessage), "downloadable": locateBackupIn(directory, name.String, path) != "", "created_at": created})
 	}
 	write(w, 200, map[string]any{"success": true, "data": items, "total": total, "limit": limit, "offset": offset})
 }
@@ -97,7 +104,11 @@ func (s *Server) dbBackupDownload(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, response{Success: false, Message: "备份文件不存在或已被删除，无法下载"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/gzip")
+	if strings.HasSuffix(name, ".gz") {
+		w.Header().Set("Content-Type", "application/gzip")
+	} else {
+		w.Header().Set("Content-Type", "application/vnd.sqlite3")
+	}
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	http.ServeFile(w, r, file)
 }

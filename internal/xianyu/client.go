@@ -66,9 +66,15 @@ type Manager struct {
 	blocked          map[string][32]byte
 	tokenFetcher     func(context.Context, Account, string) (string, map[string]string, error)
 	writers          map[string]*activeWriter
-	deliveryMu       sync.Mutex
 	deliveryMTOPCall func(context.Context, MTOPOptions) MTOPResult
 	ratings          *RatingService
+	deliveryLocks    sync.Map
+	deliverySend     func(context.Context, string, string, string, string) (string, error)
+	deliveryCreate   func(context.Context, string, string, string) (string, error)
+	deliveryImage    func(context.Context, string, string, string, string, int, int) (string, error)
+	deliveryWait     time.Duration
+	deliveryDataDir  string
+	deliveryRecover  func(context.Context, int64, string)
 }
 
 type activeWriter struct {
@@ -78,6 +84,9 @@ type activeWriter struct {
 }
 
 func NewManager(db *sql.DB, log *slog.Logger, onMessage func(Incoming)) *Manager {
+	if log == nil {
+		log = slog.Default()
+	}
 	return &Manager{db: db, log: log, onMessage: onMessage, running: map[string]context.CancelFunc{}, online: map[string]bool{}, blocked: map[string][32]byte{}, writers: map[string]*activeWriter{}}
 }
 func (m *Manager) Run(ctx context.Context) {
@@ -860,186 +869,29 @@ func (m *Manager) persistOrderEvent(ctx context.Context, a Account, v Incoming) 
 	}
 }
 
-type deliveryCard struct {
-	ID                           int64
-	Content, Original, Remaining string
-	Consumable                   bool
-}
+type deliveryCard struct{ ID int64 }
 
 func (m *Manager) autoDeliver(ctx context.Context, a Account, orderNo string, v Incoming) {
-	m.deliveryMu.Lock()
-	defer m.deliveryMu.Unlock()
-	var status, itemID, buyerID, raw string
-	if m.db.QueryRowContext(ctx, `SELECT COALESCE(status,''),COALESCE(item_id,''),COALESCE(buyer_id,''),data FROM xy_orders WHERE owner_id=? AND account_id=? AND order_no=?`, a.OwnerID, a.AccountID, orderNo).Scan(&status, &itemID, &buyerID, &raw) != nil {
-		return
+	result := m.DeliverOrder(ctx, DeliveryRequest{OwnerID: a.OwnerID, AccountID: a.AccountID, OrderNo: orderNo, ChatID: v.ChatID, Mode: "auto"})
+	if result.Success && !result.Skipped {
+		data, _ := json.Marshal(map[string]any{"order_no": orderNo, "confirmed": result.Confirmed, "quantity_sent": result.Quantity, "send_status": "success"})
+		_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'auto_delivery',?,'自动发货成功',?)`, a.OwnerID, a.AccountID, string(data))
 	}
-	if strings.EqualFold(status, "shipped") || strings.EqualFold(status, "completed") {
-		return
-	}
-	deliveryState := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &deliveryState)
-	if HasDeliveryAttempt(deliveryState) {
-		return
-	}
-	if a.DeliveryDisabled || itemID == "" || buyerID == "" || v.ChatID == "" {
-		m.recordDeliveryFailure(ctx, a, orderNo, "账号已禁用自动发货，或订单缺少商品、买家、会话信息")
-		return
-	}
-	m.mu.Lock()
-	connected := m.writers[a.AccountID] != nil
-	m.mu.Unlock()
-	if !connected {
-		m.recordDeliveryFailure(ctx, a, orderNo, "发货消息发送失败: 账号IM未连接")
-		return
-	}
-	card, err := m.takeDeliveryCard(ctx, a.OwnerID, a.AccountID, itemID, raw)
-	if err != nil {
-		m.recordDeliveryFailure(ctx, a, orderNo, err.Error())
-		return
-	}
-	confirmFirst := a.AutoConfirm && a.ConfirmBeforeSend && !a.OnlySendCard
-	if confirmFirst {
-		if err = m.confirmDelivery(ctx, a, orderNo, itemID, buyerID, raw); err != nil {
-			m.restoreDeliveryCard(ctx, card)
-			m.recordDeliveryFailure(ctx, a, orderNo, err.Error())
-			return
-		}
-	}
-	if err = m.prepareDeliverySend(ctx, a, orderNo, card, confirmFirst); err != nil {
-		m.restoreDeliveryCard(ctx, card)
-		m.recordDeliveryFailure(ctx, a, orderNo, "保存发货防重状态失败: "+err.Error())
-		return
-	}
-	if _, err = m.SendText(ctx, a.AccountID, v.ChatID, buyerID, card.Content); err != nil {
-		// A write failure may follow a partial network send. Keep the reserved
-		// content and durable guard instead of making the CDK sellable again.
-		m.recordDeliveryFailure(ctx, a, orderNo, "卡券已取出，消息发送失败或结果不明，请人工核对: "+err.Error())
-		return
-	}
-	if err = m.markDeliveryCardSent(ctx, a, orderNo, card); err != nil {
-		m.recordDeliveryFailure(ctx, a, orderNo, "卡券已发送，保存发送状态失败，请人工核对: "+err.Error())
-		return
-	}
-	if a.AutoConfirm && !a.OnlySendCard && !confirmFirst {
-		if err = m.confirmDelivery(ctx, a, orderNo, itemID, buyerID, raw); err != nil {
-			m.recordDeliveryFailure(ctx, a, orderNo, "卡券已发送，但确认发货失败: "+err.Error())
-			return
-		}
-	}
-	if err = m.finishDelivery(ctx, a, orderNo, status); err != nil {
-		m.recordDeliveryFailure(ctx, a, orderNo, "卡券已发送，保存发货完成状态失败，请人工核对: "+err.Error())
-		return
-	}
-	event, _ := json.Marshal(map[string]any{"order_no": orderNo, "card_id": card.ID, "confirmed": a.AutoConfirm && !a.OnlySendCard})
-	_, _ = m.db.ExecContext(ctx, `INSERT INTO event_logs(owner_id,kind,account_id,message,data) VALUES(?,'auto_delivery',?,'自动发货成功',?)`, a.OwnerID, a.AccountID, string(event))
 }
 
-// Redeliver retries the same idempotent delivery path used by realtime paid
-// messages. It is called by the monolith scheduler for messages missed while
-// an account was disconnected.
 func (m *Manager) Redeliver(ctx context.Context, orderNo string) error {
-	var ownerID int64
-	var accountID, buyerID, raw string
-	if err := m.db.QueryRowContext(ctx, `SELECT owner_id,COALESCE(account_id,''),COALESCE(buyer_id,''),data FROM xy_orders WHERE order_no=?`, orderNo).Scan(&ownerID, &accountID, &buyerID, &raw); err != nil {
+	var owner int64
+	var account string
+	if err := m.db.QueryRowContext(ctx, `SELECT owner_id,COALESCE(account_id,'') FROM xy_orders WHERE order_no=?`, orderNo).Scan(&owner, &account); err != nil {
 		return errors.New("订单不存在")
 	}
-	var a Account
-	if err := m.db.QueryRowContext(ctx, `SELECT id,owner_id,account_id,cookie,COALESCE(proxy_type,'none'),COALESCE(proxy_host,''),proxy_port,proxy_user,proxy_pass,auto_confirm,confirm_before_send,send_before_confirm,only_send_card,delivery_disabled FROM xy_accounts WHERE owner_id=? AND account_id=? AND status='active'`, ownerID, accountID).Scan(&a.ID, &a.OwnerID, &a.AccountID, &a.Cookie, &a.ProxyType, &a.ProxyHost, &a.ProxyPort, &a.ProxyUser, &a.ProxyPass, &a.AutoConfirm, &a.ConfirmBeforeSend, &a.SendBeforeConfirm, &a.OnlySendCard, &a.DeliveryDisabled); err != nil {
-		return errors.New("账号不存在或未启用")
-	}
-	data := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &data)
-	if HasDeliveryAttempt(data) {
-		return deliveryAttemptError(data)
-	}
-	chatID, err := EnsureOrderChat(ctx, m.db, ownerID, accountID, orderNo, m.CreateChat)
-	if err != nil {
-		m.recordDeliveryFailure(ctx, a, orderNo, err.Error())
-		return err
-	}
-	m.autoDeliver(ctx, a, orderNo, Incoming{AccountID: accountID, SenderID: buyerID, ChatID: chatID, ReceivedAt: time.Now()})
-	var updated string
-	_ = m.db.QueryRowContext(ctx, `SELECT data FROM xy_orders WHERE order_no=?`, orderNo).Scan(&updated)
-	state := map[string]any{}
-	_ = json.Unmarshal([]byte(updated), &state)
-	if HasDeliveryAttempt(state) {
-		return deliveryAttemptError(state)
-	}
-	if reason := stringSetting(state, "delivery_fail_reason"); reason != "" {
-		return errors.New(reason)
-	}
-	return errors.New("补发未完成")
-}
-
-func (m *Manager) takeDeliveryCard(ctx context.Context, ownerID int64, accountID, itemID, orderData string) (deliveryCard, error) {
-	var c deliveryCard
-	id, typ, data, err := SelectDeliveryCard(ctx, m.db, ownerID, accountID, itemID, orderData)
-	if err != nil {
-		return c, err
-	}
-	c.ID = id
-	values := map[string]any{}
-	_ = json.Unmarshal([]byte(data), &values)
-	switch typ {
-	case "text":
-		c.Content = strings.TrimSpace(firstNonempty(stringSetting(values, "text_content"), stringSetting(values, "content")))
-		if c.Content == "" {
-			return c, errors.New("文本卡券内容为空")
-		}
-	case "data":
-		lines := nonemptyDeliveryLines(firstNonempty(stringSetting(values, "data_content"), stringSetting(values, "content")))
-		if len(lines) == 0 {
-			return c, errors.New("卡密库存不足")
-		}
-		c.Content, c.Consumable, c.Original = lines[0], true, data
-		values["data_content"] = strings.Join(lines[1:], "\n")
-		b, _ := json.Marshal(values)
-		c.Remaining = string(b)
-		res, e := m.db.ExecContext(ctx, `UPDATE cards SET data=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND data=?`, c.Remaining, c.ID, c.Original)
-		if e != nil {
-			return c, e
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return c, errors.New("卡密库存状态已变化")
-		}
-	default:
-		return c, errors.New("自动发货当前仅支持文本或卡密卡券")
-	}
-	return c, nil
-}
-func (m *Manager) restoreDeliveryCard(ctx context.Context, c deliveryCard) {
-	if c.Consumable {
-		_, _ = m.db.ExecContext(ctx, `UPDATE cards SET data=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND data=?`, c.Original, c.ID, c.Remaining)
-	}
-}
-func (m *Manager) confirmDelivery(ctx context.Context, a Account, orderNo, itemID, buyerID, raw string) error {
-	data := map[string]any{}
-	_ = json.Unmarshal([]byte(raw), &data)
-	api := "mtop.taobao.idle.logistic.consign.dummy"
-	payload := map[string]any{"orderId": orderNo, "tradeText": "", "picList": []any{}, "newUnconsign": true}
-	if boolSetting(data, "is_bargain") {
-		api = "mtop.idle.groupon.activity.seller.freeshipping"
-		payload = map[string]any{"bizOrderId": orderNo, "itemId": json.Number(itemID), "buyerId": json.Number(buyerID)}
-	}
-	call := MTOPCall
-	if m.deliveryMTOPCall != nil {
-		call = m.deliveryMTOPCall
-	}
-	res := call(ctx, MTOPOptions{API: api, Version: "1.0", Cookie: a.Cookie, Proxy: func() string {
-		if p := proxyURL(a); p != nil {
-			return p.String()
-		}
-		return ""
-	}(), Data: payload})
-	if res.Cookie != "" && res.Cookie != a.Cookie {
-		_, _ = m.db.ExecContext(ctx, `UPDATE xy_accounts SET cookie=?,last_refresh_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?`, res.Cookie, a.ID)
-	}
-	if !res.Success && !strings.Contains(res.Error, "ORDER_ALREADY_DELIVERY") && !strings.Contains(res.Error, "已发货成功") {
-		return errors.New(firstNonempty(res.Error, "确认发货失败"))
+	result := m.DeliverOrder(ctx, DeliveryRequest{OwnerID: owner, AccountID: account, OrderNo: orderNo, Mode: "scheduled"})
+	if result.Error != "" {
+		return errors.New(result.Error)
 	}
 	return nil
 }
+
 func (m *Manager) recordDeliveryFailure(ctx context.Context, a Account, orderNo, reason string) {
 	_, _ = m.db.ExecContext(ctx, `UPDATE xy_orders SET data=json_set(COALESCE(data,'{}'),'$.delivery_fail_reason',?),updated_at=CURRENT_TIMESTAMP WHERE owner_id=? AND account_id=? AND order_no=?`, reason, a.OwnerID, a.AccountID, orderNo)
 	event, _ := json.Marshal(map[string]any{"order_no": orderNo, "error": reason})

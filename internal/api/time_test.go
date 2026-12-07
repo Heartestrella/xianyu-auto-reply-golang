@@ -2,12 +2,15 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/zhinianboke/xianyu-auto-go/internal/database"
+	"github.com/zhinianboke/xianyu-auto-go/internal/observability"
 )
 
 func TestServerTimeAndSystemLogs(t *testing.T) {
@@ -27,6 +30,16 @@ func TestServerTimeAndSystemLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Server{db: db}
+	directory := t.TempDir()
+	logs, err := observability.New(directory, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { logs.Close() })
+	s.SetRuntimeLogs(logs)
+	if err := os.WriteFile(filepath.Join(directory, "app.log"), []byte("{\"time\":\"2026-10-20T00:04:34+08:00\",\"level\":\"ERROR\",\"msg\":\"failed\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	w := httptest.NewRecorder()
 	s.adminLogs(w, httptest.NewRequest("GET", "/?level=ERROR", nil))
 	var body struct {

@@ -7,13 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/zhinianboke/xianyu-auto-go/internal/database"
 	"github.com/zhinianboke/xianyu-auto-go/internal/xianyu"
 )
 
@@ -65,7 +63,7 @@ func New(db *sql.DB, log *slog.Logger) *Engine {
 	return e
 }
 func (e *Engine) Run(ctx context.Context) {
-	tick := time.NewTicker(30 * time.Second)
+	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	e.scan(ctx)
 	for {
@@ -203,14 +201,6 @@ func (e *Engine) runAutoOrder(ctx context.Context, _ map[string]any) error {
 	}
 	return e.autoOrder(ctx)
 }
-func (e *Engine) logRetention(ctx context.Context, cfg map[string]any) error {
-	days := 30
-	if v, ok := cfg["retention_days"].(float64); ok && v > 0 {
-		days = int(v)
-	}
-	_, err := e.db.ExecContext(ctx, `DELETE FROM event_logs WHERE created_at < datetime('now',?)`, fmt.Sprintf("-%d day", days))
-	return err
-}
 func (e *Engine) optimize(ctx context.Context, cfg map[string]any) error {
 	_, err := e.db.ExecContext(ctx, `PRAGMA optimize`)
 	return err
@@ -230,52 +220,6 @@ func (e *Engine) databasePath(ctx context.Context) (string, error) {
 		}
 	}
 	return "", errors.New("无法确定SQLite数据库路径")
-}
-
-func (e *Engine) dbBackup(ctx context.Context, cfg map[string]any) error {
-	databasePath, err := e.databasePath(ctx)
-	if err != nil {
-		return err
-	}
-	backupDir := filepath.Join(filepath.Dir(databasePath), "backups")
-	if configured := strings.TrimSpace(fmt.Sprint(cfg["directory"])); configured != "" && configured != "<nil>" {
-		if filepath.IsAbs(configured) {
-			backupDir = configured
-		} else {
-			backupDir = filepath.Join(filepath.Dir(databasePath), configured)
-		}
-	}
-	if err = os.MkdirAll(backupDir, 0755); err != nil {
-		return err
-	}
-	name := "xianyu-" + time.Now().Format("20060102-150405") + ".db"
-	target := filepath.Join(backupDir, name)
-	started := time.Now()
-	// The business pool serializes writes. Never occupy its only connection
-	// while copying the entire database: login, health and IM would all wait.
-	if err = database.BackupFile(ctx, databasePath, target); err != nil {
-		return err
-	}
-	info, err := os.Stat(target)
-	if err != nil {
-		return err
-	}
-	_, _ = e.db.ExecContext(ctx, `INSERT INTO xy_db_backup_log(status,file_name,file_path,file_size,duration_ms) VALUES('success',?,?,?,?)`, name, target, info.Size(), time.Since(started).Milliseconds())
-	retention := 7
-	if n, ok := cfg["retention_days"].(float64); ok && n > 0 {
-		retention = int(n)
-	}
-	cutoff := time.Now().Add(-time.Duration(retention) * 24 * time.Hour)
-	entries, _ := os.ReadDir(backupDir)
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "xianyu-") || filepath.Ext(entry.Name()) != ".db" {
-			continue
-		}
-		if stat, x := entry.Info(); x == nil && stat.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(backupDir, entry.Name()))
-		}
-	}
-	return nil
 }
 
 func (e *Engine) deliveryTimeout(ctx context.Context, cfg map[string]any) error {
@@ -308,81 +252,32 @@ func (e *Engine) daySwitch(ctx context.Context, _ map[string]any) error {
 	return tx.Commit()
 }
 
-func (e *Engine) imageCleanup(ctx context.Context, cfg map[string]any) error {
-	databasePath, err := e.databasePath(ctx)
-	if err != nil {
-		return err
-	}
-	root := filepath.Join(filepath.Dir(databasePath), "uploads")
-	hours := 24
-	if n, ok := cfg["retention_hours"].(float64); ok && n > 0 {
-		hours = int(n)
-	}
-	references := map[string]bool{}
-	collect := func(query string) error {
-		rows, x := e.db.QueryContext(ctx, query)
-		if x != nil {
-			return x
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var raw string
-			if rows.Scan(&raw) != nil {
-				continue
-			}
-			var value any
-			if json.Unmarshal([]byte(raw), &value) != nil {
-				continue
-			}
-			collectImageNames(value, references)
-		}
-		return rows.Err()
-	}
-	if err = collect(`SELECT data FROM cards`); err != nil {
-		return err
-	}
-	if err = collect(`SELECT data FROM product_materials`); err != nil {
-		return err
-	}
-	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
-	allowed := map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".bmp": true}
-	for _, dirName := range []string{"cards", "images"} {
-		dir := filepath.Join(root, dirName)
-		entries, x := os.ReadDir(dir)
-		if os.IsNotExist(x) {
-			continue
-		}
-		if x != nil {
-			return x
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !allowed[strings.ToLower(filepath.Ext(entry.Name()))] || references[entry.Name()] {
-				continue
-			}
-			stat, x := entry.Info()
-			if x == nil && stat.ModTime().Before(cutoff) {
-				_ = os.Remove(filepath.Join(dir, entry.Name()))
-			}
-		}
-	}
-	return nil
-}
-
 func collectImageNames(value any, out map[string]bool) {
-	switch v := value.(type) {
+	switch current := value.(type) {
 	case map[string]any:
-		for key, child := range v {
+		for key, child := range current {
 			lower := strings.ToLower(key)
 			if strings.Contains(lower, "image") || strings.Contains(lower, "cover") || strings.Contains(lower, "url") {
-				if text, ok := child.(string); ok && text != "" {
-					out[filepath.Base(strings.Split(text, "?")[0])] = true
+				collectImageNames(child, out)
+			} else {
+				switch child.(type) {
+				case map[string]any, []any:
+					collectImageNames(child, out)
 				}
 			}
-			collectImageNames(child, out)
 		}
 	case []any:
-		for _, child := range v {
+		for _, child := range current {
 			collectImageNames(child, out)
+		}
+	case string:
+		var decoded any
+		if strings.HasPrefix(current, "[") && json.Unmarshal([]byte(current), &decoded) == nil {
+			collectImageNames(decoded, out)
+			return
+		}
+		if current != "" {
+			out[filepath.Base(strings.Split(current, "?")[0])] = true
 		}
 	}
 }

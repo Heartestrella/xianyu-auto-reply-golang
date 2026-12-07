@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zhinianboke/xianyu-auto-go/internal/database"
 )
@@ -70,7 +71,8 @@ func TestRedeliveryRecoversChatWithoutSendingCardTwice(t *testing.T) {
 	}
 	defer db.Close()
 	_, err = db.Exec(`INSERT INTO xy_accounts(owner_id,account_id,cookie,only_send_card) VALUES(1,'a','unb=123',1);
-	INSERT INTO xy_orders(owner_id,account_id,order_no,item_id,buyer_id,status,data) VALUES(1,'a','order','item','buyer','pending_ship','{"chat_id":"FAILED_buyer"}');
+	INSERT INTO xy_orders(owner_id,account_id,order_no,item_id,buyer_id,status,data) VALUES(1,'a','order','item','buyer','pending_ship','{"chat_id":"FAILED_buyer","amount":"10"}');
+	INSERT INTO xy_catalog_items(owner_id,account_id,item_id,data) VALUES(1,'a','item','{}');
 	INSERT INTO event_logs(owner_id,account_id,kind,message,data) VALUES(1,'a','incoming_message','','{"SenderID":"buyer","ChatID":"history-chat","ItemID":"item"}');
 	INSERT INTO cards(id,user_id,name,type,data) VALUES(1,1,'stock','data','{"data_content":"first\nsecond"}');
 	INSERT INTO card_item_relations(card_id,item_id) VALUES(1,'item')`)
@@ -79,6 +81,10 @@ func TestRedeliveryRecoversChatWithoutSendingCardTwice(t *testing.T) {
 	}
 	m := NewManager(db, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	sent := 0
+	m.deliveryWait = time.Millisecond
+	m.deliveryMTOPCall = func(context.Context, MTOPOptions) MTOPResult {
+		return MTOPResult{Success: true, Response: map[string]any{"data": map[string]any{"components": []any{map[string]any{"render": "orderStatusVO", "data": map[string]any{"orderStatusNodeList": []any{map[string]any{"title": "已付款", "completed": true}, map[string]any{"title": "待发货", "completed": false}}}}}}}}
+	}
 	m.writers["a"] = &activeWriter{send: func(_ int, body []byte) error {
 		sent++
 		if !strings.Contains(string(body), "history-chat") {

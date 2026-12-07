@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zhinianboke/xianyu-auto-go/internal/database"
 )
@@ -23,12 +24,14 @@ func deliveryFixture(t *testing.T) (*sql.DB, *Manager, Account, *int) {
 	t.Cleanup(func() { db.Close() })
 	_, err = db.Exec(`INSERT INTO xy_accounts(id,owner_id,account_id,cookie,auto_confirm,send_before_confirm) VALUES(1,1,'a','unb=123',1,1);
 	 INSERT INTO xy_orders(owner_id,account_id,order_no,item_id,buyer_id,status,data) VALUES(1,'a','order','item','buyer','pending_ship','{"chat_id":"chat","amount":"10","auto_delivered":false}');
+	 INSERT INTO xy_catalog_items(owner_id,account_id,item_id,data) VALUES(1,'a','item','{}');
 	 INSERT INTO cards(id,user_id,name,type,data) VALUES(1,1,'stock','data','{"data_content":"first\nsecond\nthird"}');
 	 INSERT INTO card_item_relations(card_id,item_id) VALUES(1,'item')`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := NewManager(db, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	m.deliveryWait = time.Millisecond
 	sent := new(int)
 	m.writers["a"] = &activeWriter{send: func(_ int, _ []byte) error { *sent++; return nil }}
 	return db, m, Account{ID: 1, OwnerID: 1, AccountID: "a", Cookie: "unb=123", AutoConfirm: true, SendBeforeConfirm: true}, sent
@@ -86,6 +89,7 @@ func TestDeliveryConfirmationFailureSurvivesRetriesAndRestart(t *testing.T) {
 func TestDeliveryPreConfirmationFailureCanRetrySameCard(t *testing.T) {
 	db, m, a, sent := deliveryFixture(t)
 	a.ConfirmBeforeSend = true
+	_, _ = db.Exec(`UPDATE xy_accounts SET confirm_before_send=1,send_before_confirm=0`)
 	success := false
 	m.deliveryMTOPCall = func(context.Context, MTOPOptions) MTOPResult {
 		return MTOPResult{Success: success, Error: "temporary failure"}

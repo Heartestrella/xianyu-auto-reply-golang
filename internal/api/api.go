@@ -23,6 +23,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/zhinianboke/xianyu-auto-go/internal/auth"
 	"github.com/zhinianboke/xianyu-auto-go/internal/config"
+	"github.com/zhinianboke/xianyu-auto-go/internal/observability"
 	"github.com/zhinianboke/xianyu-auto-go/internal/proxy"
 	"github.com/zhinianboke/xianyu-auto-go/internal/xianyu"
 )
@@ -50,11 +51,12 @@ type Server struct {
 	qrLogin         *qrLoginManager
 	geetestMu       sync.Mutex
 	geetestStatus   map[string]geetestState
-	agreePickupMu   sync.Mutex
 	passwordMu      sync.Mutex
 	passwordLogins  map[string]*passwordLoginSession
 	orderMTOPCall   func(context.Context, xianyu.MTOPOptions) xianyu.MTOPResult
 	ratings         *xianyu.RatingService
+	deliverOrder    func(context.Context, xianyu.DeliveryRequest) xianyu.DeliveryResult
+	runtimeLogs     *observability.Runtime
 }
 type response struct {
 	Success bool   `json:"success"`
@@ -168,6 +170,8 @@ func (s *Server) Router() http.Handler {
 			r.Delete("/password-login/cancel/{session_id}", s.passwordLoginCancel)
 			r.Get("/db-backup-logs", s.dbBackupLogs)
 			r.Get("/db-backup-logs/{log_id}/download", s.dbBackupDownload)
+			r.Delete("/db-backup-logs/{log_id}", s.dbBackupDelete)
+			r.Post("/db-backup-logs/batch-delete", s.dbBackupBatchDelete)
 			r.Get("/auto-reply-logs", s.autoReplyLogs)
 			r.Get("/user-login-logs", s.userLoginLogs)
 			r.Get("/account-login-logs", s.accountLoginLogs)
@@ -2279,6 +2283,13 @@ func (s *Server) settingPut(w http.ResponseWriter, r *http.Request) {
 		str = string(b)
 	}
 	key := chi.URLParam(r, "key")
+	if key == "log.retention_days" {
+		days, err := strconv.Atoi(str)
+		if err != nil || days < 1 || days > 365 {
+			fail(w, 400, "日志保留天数必须为1到365")
+			return
+		}
+	}
 	if key == "proxy.url" || key == "proxy.enabled" {
 		var enabledRaw, urlRaw string
 		_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(value,'') FROM system_settings WHERE key='proxy.enabled'`).Scan(&enabledRaw)
@@ -2299,6 +2310,13 @@ func (s *Server) settingPut(w http.ResponseWriter, r *http.Request) {
 	if e != nil {
 		fail(w, 500, e.Error())
 		return
+	}
+	if key == "log.retention_days" && s.runtimeLogs != nil {
+		days, _ := strconv.Atoi(str)
+		if err := s.runtimeLogs.SetRetention(days); err != nil {
+			fail(w, 500, "配置已保存，但应用日志保留策略失败: "+err.Error())
+			return
+		}
 	}
 	ok(w, "设置更新成功", nil)
 }
