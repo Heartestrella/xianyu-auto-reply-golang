@@ -110,6 +110,31 @@ func (s *Server) startScheduledPasswordLogin(owner int64, accountID, username, p
 	return true
 }
 
+func (s *Server) RecoverDeliverySession(ctx context.Context, owner int64, account string) {
+	var username, password string
+	var show bool
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(username,''),COALESCE(login_password,''),show_browser FROM xy_accounts WHERE owner_id=? AND account_id=? AND status='active'`, owner, account).Scan(&username, &password, &show); err != nil {
+		return
+	}
+	if username == "" || password == "" {
+		return
+	}
+	var claimed int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(json_extract(metadata,'$.delivery_login_retry_at'),0) FROM xy_accounts WHERE owner_id=? AND account_id=?`, owner, account).Scan(&claimed)
+	if claimed > time.Now().Unix() {
+		return
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE xy_accounts SET metadata=json_set(COALESCE(metadata,'{}'),'$.delivery_login_retry_at',?) WHERE owner_id=? AND account_id=? AND COALESCE(json_extract(metadata,'$.delivery_login_retry_at'),0)<=?`, time.Now().Add(5*time.Minute).Unix(), owner, account, time.Now().Unix())
+	if err != nil {
+		return
+	}
+	affected, _ := result.RowsAffected()
+	if affected == 0 {
+		return
+	}
+	s.startScheduledPasswordLogin(owner, account, username, password, show)
+}
+
 func (s *Server) passwordLoginStart(w http.ResponseWriter, r *http.Request) {
 	var p struct {
 		AccountID   string `json:"account_id"`

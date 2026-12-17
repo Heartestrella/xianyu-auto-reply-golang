@@ -389,6 +389,9 @@ export interface DbBackupLog {
   created_at: string
 }
 
+export const deleteDbBackupLog = (id: number): Promise<ApiResponse> => del(`${API_PREFIX}/db-backup-logs/${id}`)
+export const batchDeleteDbBackupLogs = (ids: number[]): Promise<ApiResponse> => post(`${API_PREFIX}/db-backup-logs/batch-delete`, { log_ids: ids })
+
 // 获取数据库备份日志
 export const getDbBackupLogs = async (params?: {
   page?: number
@@ -440,7 +443,7 @@ export const downloadDbBackupFile = async (
   // 从响应头解析文件名
   const disposition = response.headers.get('content-disposition') || ''
   const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i)
-  const filename = match ? decodeURIComponent(match[1]) : `backup_${logId}.sql.gz`
+  const filename = match ? decodeURIComponent(match[1]) : `backup_${logId}.db.gz`
   return { success: true, blob, filename }
 }
 

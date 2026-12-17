@@ -35,8 +35,9 @@ func TestPolishWindowConfigurationIsValidatedAndPreserved(t *testing.T) {
 		{"db_backup", "retention_days=366", 400},
 		{"db_backup", "retention_days=abc", 400},
 		{"polish", "retention_days=7", 400},
-		{"db_backup", "interval_seconds=1800&retention_days=14", 200},
-		{"db_backup", "retention_days=7", 200},
+		{"db_backup", "interval_seconds=1800&retention_days=14", 400},
+		{"db_backup", "retention_days=7", 400},
+		{"db_backup", "interval_seconds=1800", 200},
 	} {
 		r := httptest.NewRequest("PUT", "/?"+tc.query, nil)
 		route := chi.NewRouteContext()
@@ -66,7 +67,7 @@ func TestPolishWindowConfigurationIsValidatedAndPreserved(t *testing.T) {
 	}
 	var backupCfg map[string]any
 	_ = json.Unmarshal([]byte(backupRaw), &backupCfg)
-	if backupInterval != 1800 || backupCfg["retention_days"] != float64(7) {
+	if backupInterval != 1800 || backupCfg["retention_days"] != float64(10) {
 		t.Fatalf("unexpected db_backup config: %s interval=%d", backupRaw, backupInterval)
 	}
 }

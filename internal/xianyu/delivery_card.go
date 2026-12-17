@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 // SelectDeliveryCard requires exact specification matches when either the item
@@ -14,11 +15,13 @@ func SelectDeliveryCard(ctx context.Context, db *sql.DB, owner int64, account, i
 	_ = json.Unmarshal([]byte(orderData), &order)
 	name, value := stringSetting(order, "spec_name"), stringSetting(order, "spec_value")
 	var itemData string
-	_ = db.QueryRowContext(ctx, `SELECT data FROM xy_catalog_items WHERE owner_id=? AND account_id=? AND item_id=?`, owner, account, item).Scan(&itemData)
+	if err := db.QueryRowContext(ctx, `SELECT data FROM xy_catalog_items WHERE owner_id=? AND account_id=? AND item_id=?`, owner, account, item).Scan(&itemData); err != nil {
+		return 0, "", "", errors.New("商品不属于当前账号或尚未同步")
+	}
 	itemConfig := map[string]any{}
 	_ = json.Unmarshal([]byte(itemData), &itemConfig)
 	multi := boolSetting(itemConfig, "is_multi_spec")
-	rows, err := db.QueryContext(ctx, `SELECT c.id,c.type,c.data FROM cards c JOIN card_item_relations r ON r.card_id=c.id WHERE c.user_id=? AND c.enabled=1 AND r.item_id=? ORDER BY c.id`, owner, item)
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT c.id,c.type,c.data FROM cards c JOIN card_item_relations r ON r.card_id=c.id WHERE c.user_id=? AND c.enabled=1 AND r.item_id=? AND COALESCE(r.source,'own')='own' AND COALESCE(r.dock_record_id,0)=0 AND COALESCE(json_extract(c.data,'$.is_deleted'),0)=0 ORDER BY c.id`, owner, item)
 	if err != nil {
 		return 0, "", "", err
 	}
@@ -50,11 +53,16 @@ func SelectDeliveryCard(ctx context.Context, db *sql.DB, owner int64, account, i
 	if multi && (name == "" || value == "") {
 		return 0, "", "", errors.New("多规格订单缺少规格信息，请先同步订单详情")
 	}
+	var matches []candidate
 	for _, c := range cards {
-		if multi && (!c.multi || c.name != name || c.value != value) {
+		hasSpec := name != "" && value != ""
+		if c.multi != hasSpec || (hasSpec && (!strings.EqualFold(strings.TrimSpace(c.name), strings.TrimSpace(name)) || !strings.EqualFold(strings.TrimSpace(c.value), strings.TrimSpace(value)))) {
 			continue
 		}
-		return c.id, c.typ, c.raw, nil
+		matches = append(matches, c)
 	}
-	return 0, "", "", errors.New("未找到与订单规格匹配的可用卡券")
+	if len(matches) != 1 {
+		return 0, "", "", errors.New("未唯一匹配到可用自有卡券，请检查商品关联与订单规格")
+	}
+	return matches[0].id, matches[0].typ, matches[0].raw, nil
 }

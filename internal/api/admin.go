@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"database/sql"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -284,68 +283,19 @@ func (s *Server) todayStats(w http.ResponseWriter, r *http.Request) {
 	out["today_agent_orders"] = 0
 	write(w, 200, out)
 }
-func (s *Server) adminLogs(w http.ResponseWriter, r *http.Request) {
-	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
-	if lines < 1 || lines > 5000 {
-		lines = 200
-	}
-	query := `SELECT id,created_at,level,kind,COALESCE(message,'') FROM event_logs WHERE 1=1`
-	args := []any{}
-	if level := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("level"))); level != "" {
-		if level == "WARNING" {
-			level = "WARN"
-		}
-		query += ` AND upper(level) IN (?,?)`
-		other := level
-		if level == "WARN" {
-			other = "WARNING"
-		}
-		args = append(args, level, other)
-	}
-	args = append(args, lines)
-	rows, e := s.db.QueryContext(r.Context(), query+` ORDER BY id DESC LIMIT ?`, args...)
-	if e != nil {
-		fail(w, 500, e.Error())
-		return
-	}
-	defer rows.Close()
-	logs := []string{}
-	items := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		var t, l, k, m string
-		if err := rows.Scan(&id, &t, &l, &k, &m); err != nil {
-			fail(w, 500, err.Error())
-			return
-		}
-		local := databaseTimeInServerZone(t)
-		logs = append(logs, fmt.Sprintf("%s %s [%s] %s", local, l, k, m))
-		level := strings.ToLower(l)
-		if level == "warn" {
-			level = "warning"
-		}
-		items = append(items, map[string]any{"id": fmt.Sprint(id), "created_at": local, "level": level, "module": k, "message": m})
-	}
-	if err := rows.Err(); err != nil {
-		fail(w, 500, err.Error())
-		return
-	}
-	write(w, 200, map[string]any{"success": true, "data": items, "logs": logs, "total": len(logs)})
-}
-func (s *Server) adminLogsClear(w http.ResponseWriter, r *http.Request) {
-	_, e := s.db.ExecContext(r.Context(), `DELETE FROM event_logs`)
-	if e != nil {
-		fail(w, 500, e.Error())
-		return
-	}
-	ok(w, "日志已清空", nil)
-}
 
 func (s *Server) adminEventKindClear(kind string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := `DELETE FROM event_logs WHERE kind IN (?,?)`
 		args := []any{kind, "scheduled_" + kind}
-		if r.URL.Query().Has("days") {
+		if kind == "rate" {
+			query = `DELETE FROM event_logs WHERE kind=?`
+			args = []any{"scheduled_rate"}
+		}
+		taskLog := kind == "rate" || kind == "polish" || kind == "redelivery" || kind == "red_flower" || kind == "login_renew" || kind == "close_notice" || kind == "api_cookie_renew"
+		if taskLog {
+			query += ` AND created_at<datetime('now','-10 days')`
+		} else if r.URL.Query().Has("days") {
 			days, err := strconv.Atoi(r.URL.Query().Get("days"))
 			if err != nil || days < 1 || days > 36500 {
 				fail(w, 400, "保留天数必须为正整数")
@@ -353,6 +303,22 @@ func (s *Server) adminEventKindClear(kind string) http.HandlerFunc {
 			}
 			query += ` AND created_at<datetime('now',?)`
 			args = append(args, fmt.Sprintf("-%d days", days))
+		}
+		if kind == "risk_control" || kind == "account_login" {
+			if account := r.URL.Query().Get("cookie_id"); account != "" {
+				query += " AND account_id=?"
+				args = append(args, account)
+			}
+		}
+		if kind == "risk_control" {
+			if status := r.URL.Query().Get("processing_status"); status != "" {
+				if status != "processing" && status != "success" && status != "failed" && status != "cancelled" {
+					fail(w, 400, "无效的处理状态")
+					return
+				}
+				query += ` AND COALESCE(json_extract(data,'$.processing_status'),json_extract(data,'$.status'))=?`
+				args = append(args, status)
+			}
 		}
 		res, err := s.db.ExecContext(r.Context(), query, args...)
 		if err != nil {
@@ -362,34 +328,6 @@ func (s *Server) adminEventKindClear(kind string) http.HandlerFunc {
 		n, _ := res.RowsAffected()
 		ok(w, "日志已清空", map[string]any{"deleted_count": n})
 	}
-}
-
-func (s *Server) adminLogsExport(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="system_logs_%d.csv"`, time.Now().Unix()))
-	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF})
-	writer := csv.NewWriter(w)
-	_ = writer.Write([]string{"ID", "时间", "级别", "类型", "账号", "消息", "数据"})
-	rows, err := s.db.QueryContext(r.Context(), `SELECT id,created_at,level,kind,COALESCE(account_id,''),message,data FROM event_logs ORDER BY id DESC`)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var created, level, kind, account, message, data string
-		if rows.Scan(&id, &created, &level, &kind, &account, &message, &data) == nil {
-			_ = writer.Write([]string{fmt.Sprint(id), databaseTimeInServerZone(created), level, kind, account, message, data})
-		}
-	}
-	writer.Flush()
-}
-
-func (s *Server) adminLogFiles(w http.ResponseWriter, r *http.Request) {
-	var count int64
-	var first, last sql.NullString
-	_ = s.db.QueryRowContext(r.Context(), `SELECT count(*),min(created_at),max(created_at) FROM event_logs`).Scan(&count, &first, &last)
-	write(w, 200, map[string]any{"success": true, "data": []map[string]any{{"name": "sqlite:event_logs", "size": count, "created_at": nullText(first), "updated_at": nullText(last)}}})
 }
 
 func (s *Server) scheduledTasks(w http.ResponseWriter, r *http.Request) {

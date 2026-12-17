@@ -5,7 +5,7 @@ import { formatDateTime, getServerDateInputValue } from '@/utils/date'
  * 功能：
  * 1. 显示数据库备份任务的执行日志列表（每小时自动备份一次，每次一条记录）
  * 2. 支持按状态、时间范围筛选与分页查询
- * 3. 支持下载备份文件（.sql.gz）
+ * 3. 支持下载备份文件（.db.gz）
  */
 import { useEffect, useState } from 'react'
 import {
@@ -16,14 +16,18 @@ import {
   Download,
   Loader2,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
 
 import {
   downloadDbBackupFile,
+  deleteDbBackupLog,
+  batchDeleteDbBackupLogs,
   getDbBackupLogs,
   type DbBackupLog,
 } from '@/api/admin'
 import { PageLoading } from '@/components/common/Loading'
+import { ConfirmModal } from '@/components/common/ConfirmModal'
 import { useAuthStore } from '@/store/authStore'
 import { useUIStore } from '@/store/uiStore'
 import { getApiErrorMessage } from '@/utils/request'
@@ -78,6 +82,22 @@ export function DbBackupLogs() {
   const [currentPage, setCurrentPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [total, setTotal] = useState(0)
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
+  const [deleteIds, setDeleteIds] = useState<number[]>([])
+  const [deleting, setDeleting] = useState(false)
+  const handleDelete = async () => {
+    if (!deleteIds.length || deleting) return
+    setDeleting(true)
+    try {
+      const result = deleteIds.length === 1 ? await deleteDbBackupLog(deleteIds[0]) : await batchDeleteDbBackupLogs(deleteIds)
+      addToast({ type: result.success ? 'success' : 'error', message: result.message || '备份删除完成' })
+      setDeleteIds([])
+      setSelectedIds(new Set())
+      await loadLogs(1, pageSize)
+    } catch (error) {
+      addToast({ type: 'error', message: getApiErrorMessage(error, '备份删除失败') })
+    } finally { setDeleting(false) }
+  }
 
   const loadLogs = async (nextPage: number = currentPage, nextPageSize: number = pageSize) => {
     if (!_hasHydrated || !isAuthenticated || !token) return
@@ -91,6 +111,7 @@ export function DbBackupLogs() {
         end_date: endDate || undefined,
       })
       if (result.success) {
+        setSelectedIds(new Set())
         setLogs(result.data || [])
         setCurrentPage(nextPage)
         setPageSize(nextPageSize)
@@ -133,7 +154,7 @@ export function DbBackupLogs() {
       const url = window.URL.createObjectURL(result.blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = result.filename || log.file_name || 'backup.sql.gz'
+      link.download = result.filename || log.file_name || 'backup.db.gz'
       document.body.appendChild(link)
       link.click()
       document.body.removeChild(link)
@@ -174,7 +195,7 @@ export function DbBackupLogs() {
     )
   }
 
-  if (loading && logs.length === 0) {
+  if (loading && logs.length === 0 && deleteIds.length === 0) {
     return <PageLoading />
   }
 
@@ -187,6 +208,9 @@ export function DbBackupLogs() {
           <p className="page-description">查看数据库自动备份的执行结果，支持下载备份文件</p>
         </div>
         <div className="flex gap-3 flex-wrap">
+          <button className="btn-ios-danger" disabled={!selectedIds.size || deleting} onClick={() => setDeleteIds([...selectedIds])}>
+            <Trash2 className="w-4 h-4" />删除所选
+          </button>
           <button onClick={() => loadLogs()} disabled={loading} className="btn-ios-secondary">
             {loading ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -256,6 +280,7 @@ export function DbBackupLogs() {
           <table className="table-ios">
             <thead className="sticky top-0 bg-white dark:bg-slate-800 z-10">
               <tr>
+                <th><input type="checkbox" aria-label="选择当前页" checked={logs.length > 0 && logs.every(log => selectedIds.has(log.id))} onChange={event => setSelectedIds(event.target.checked ? new Set(logs.map(log => log.id)) : new Set())} /></th>
                 <th className="min-w-[100px]">状态</th>
                 <th className="min-w-[280px]">备份文件名</th>
                 <th className="min-w-[100px]">文件大小</th>
@@ -270,7 +295,7 @@ export function DbBackupLogs() {
             <tbody>
               {logs.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="text-center py-8 text-slate-500 dark:text-slate-400">
+                  <td colSpan={10} className="text-center py-8 text-slate-500 dark:text-slate-400">
                     <div className="flex flex-col items-center gap-2">
                       <Database className="w-12 h-12 text-slate-300 dark:text-slate-600" />
                       <p>暂无数据库备份日志</p>
@@ -280,6 +305,7 @@ export function DbBackupLogs() {
               ) : (
                 logs.map((log) => (
                   <tr key={log.id}>
+                    <td><input type="checkbox" aria-label={'选择备份 ' + log.id} checked={selectedIds.has(log.id)} onChange={event => setSelectedIds(previous => { const next = new Set(previous); if (event.target.checked) next.add(log.id); else next.delete(log.id); return next })} /></td>
                     <td className="whitespace-nowrap">{renderStatus(log.status)}</td>
                     <td className="font-medium text-blue-600 dark:text-blue-400 max-w-[300px]">
                       <span className="block truncate" title={log.file_name || ''}>
@@ -324,6 +350,7 @@ export function DbBackupLogs() {
                       ) : (
                         <span className="text-xs text-slate-400 dark:text-slate-500">不可下载</span>
                       )}
+                      <button onClick={() => setDeleteIds([log.id])} disabled={deleting} className="ml-2 text-red-600" aria-label={'删除备份 ' + log.id}><Trash2 className="h-4 w-4" /></button>
                     </td>
                   </tr>
                 ))
@@ -374,6 +401,7 @@ export function DbBackupLogs() {
           </div>
         )}
       </div>
+      <ConfirmModal isOpen={deleteIds.length > 0} title="删除备份" message="确认删除所选备份日志及关联文件？此操作不可恢复。" type="danger" loading={deleting} onConfirm={handleDelete} onCancel={() => { if (!deleting) setDeleteIds([]) }} />
     </div>
   )
 }

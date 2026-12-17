@@ -69,14 +69,22 @@ func (s *Server) orderNoLogisticsDelivery(w http.ResponseWriter, r *http.Request
 		api = "mtop.idle.groupon.activity.seller.freeshipping"
 		payload = map[string]any{"bizOrderId": o.OrderNo, "itemId": json.Number(o.ItemID), "buyerId": json.Number(o.BuyerID)}
 	}
-	res := xianyu.MTOPCall(r.Context(), xianyu.MTOPOptions{API: api, Version: "1.0", Cookie: o.Account.Cookie, Proxy: accountProxy(o.Account), Data: payload})
+	res := s.callOrderMTOP(r.Context(), xianyu.MTOPOptions{API: api, Version: "1.0", Cookie: o.Account.Cookie, Proxy: accountProxy(o.Account), Data: payload})
 	s.persistOrderActionCookie(r, o.Account, res.Cookie)
 	already := strings.Contains(res.Error, "ORDER_ALREADY_DELIVERY") || strings.Contains(res.Error, "已发货成功")
 	if !res.Success && !already {
 		write(w, 200, response{Success: false, Message: firstNonemptyAPI(res.Error, "无物流发货失败")})
 		return
 	}
-	_, _ = s.db.ExecContext(r.Context(), `UPDATE xy_orders SET status='shipped',delivery_method='manual',updated_at=CURRENT_TIMESTAMP WHERE id=?`, o.ID)
+	_, err := s.db.ExecContext(r.Context(), `UPDATE xy_orders SET status='shipped',delivery_method='manual',
+	 data=CASE WHEN COALESCE(json_extract(data,'$.delivery_card_sent'),0)=1 AND COALESCE(json_extract(data,'$.delivery_send_in_progress'),0)=0
+	 THEN json_set(data,'$.auto_delivered',json('true'),'$.card_only_delivered',json('false'),'$.delivery_fail_reason','',
+	 '$.delivery_result.delivery_incomplete',json('false'),'$.delivery_result.platform_shipping_confirmed',json('true'),'$.delivery_result.message','')
+	 ELSE data END,updated_at=CURRENT_TIMESTAMP WHERE id=?`, o.ID)
+	if err != nil {
+		write(w, 200, response{Success: false, Message: "平台已确认发货，但本地状态保存失败，请刷新后重试"})
+		return
+	}
 	ok(w, "无物流发货成功", map[string]any{"order_no": o.OrderNo, "already_delivered": already})
 }
 

@@ -23,7 +23,6 @@ export function ScheduledTasks() {
   // 编辑状态
   const [editingTask, setEditingTask] = useState<string | null>(null)
   const [editInterval, setEditInterval] = useState<number>(0)
-  const [editRetention, setEditRetention] = useState<number>(7)
   const [editStart, setEditStart] = useState('00:00')
   const [editEnd, setEditEnd] = useState('23:59')
   const [updating, setUpdating] = useState<string | null>(null)
@@ -88,7 +87,6 @@ export function ScheduledTasks() {
   const handleStartEdit = (task: ScheduledTask) => {
     setEditingTask(task.task_code)
     setEditInterval(task.interval_seconds)
-    setEditRetention(task.retention_days ?? 7)
     setEditStart(task.run_start_time || '00:00')
     setEditEnd(task.run_end_time || '23:59')
   }
@@ -110,16 +108,11 @@ export function ScheduledTasks() {
       addToast({ type: 'error', message: '请选择同一天内有效的开始和结束时间' })
       return
     }
-    if (taskCode === 'db_backup' && (!Number.isInteger(editRetention) || editRetention < 1 || editRetention > 365)) {
-      addToast({ type: 'error', message: '备份保留天数应为 1 到 365 的整数' })
-      return
-    }
     setUpdating(taskCode)
     try {
       const result = await updateScheduledTask(taskCode, {
         interval_seconds: editInterval,
         ...(taskCode === 'polish' ? { run_start_time: editStart, run_end_time: editEnd } : {}),
-        ...(taskCode === 'db_backup' ? { retention_days: editRetention } : {}),
       })
       if (result.success) {
         addToast({ type: 'success', message: result.message })
@@ -247,28 +240,7 @@ export function ScheduledTasks() {
                       )}
                     </td>
                     <td>
-                      {task.task_code === 'db_backup' ? (
-                        editingTask === task.task_code ? (
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="number"
-                              min="1"
-                              max="365"
-                              value={editRetention}
-                              onChange={(e) => setEditRetention(Number(e.target.value))}
-                              className="w-20 px-2 py-1 border border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-sm"
-                            />
-                            <span className="text-sm text-slate-500">天</span>
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-1">
-                            <span className="font-medium">{task.retention_days ?? 7}</span>
-                            <span className="text-sm text-slate-500">天</span>
-                          </div>
-                        )
-                      ) : (
-                        <span className="text-slate-400">-</span>
-                      )}
+                      {task.task_code === 'db_backup' ? <span>10 天</span> : <span className="text-slate-400">-</span>}
                     </td>
                     <td>
                       {task.task_code === 'polish' ? (

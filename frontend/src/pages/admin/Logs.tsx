@@ -189,7 +189,7 @@ export function Logs() {
       <ConfirmModal
         isOpen={clearConfirm}
         title="清空确认"
-        message="确定要清空所有系统日志吗？此操作不可恢复！"
+        message="确定要清空运行日志文件吗？自动回复、发货和订单记录将保留。"
         confirmText="清空"
         cancelText="取消"
         type="danger"

@@ -81,6 +81,39 @@ func TestRelistDiscoveryIgnoresErrorRule(t *testing.T) {
 	}
 }
 
+func TestRelistRejectsIncompleteDeliveryAtDiscoveryAndExecution(t *testing.T) {
+	for _, status := range []string{"pending_ship", "shipped"} {
+		for _, flag := range []string{"delivery_result.delivery_incomplete", "delivery_send_in_progress"} {
+			t.Run(status+"/"+flag, func(t *testing.T) {
+				e := newRelistEngine(t)
+				seedRelistBase(t, e, "active")
+				_, err := e.db.Exec(`UPDATE xy_orders SET status=?,data=json_set(data,'$.card_only_delivered',json('true'),'$.`+flag+`',json('true'))`, status)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := context.Background()
+				if err = e.discoverRelistEvents(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if relistEventCount(e, t) != 0 {
+					t.Fatal("incomplete delivery triggered relisting")
+				}
+				_, err = e.db.Exec(`INSERT INTO xy_auto_relist_events(id,user_id,rule_id,material_id,account_id,order_no,old_item_id,status,attempt_count,publish_state) VALUES(1,1,1,1,'a','o-1','item-1','pending',0,'not_started')`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = e.processRelistEvent(ctx, 1, 300, 3); err != nil {
+					t.Fatal(err)
+				}
+				var eventStatus string
+				if err = e.db.QueryRow(`SELECT status FROM xy_auto_relist_events WHERE id=1`).Scan(&eventStatus); err != nil || eventStatus != "skipped" {
+					t.Fatal("existing event bypassed live check", eventStatus, err)
+				}
+			})
+		}
+	}
+}
+
 // 旧商品仍在售时事件暂缓回 pending 并延后确认，规则置 waiting，不消耗重试次数。
 func TestRelistDeferWhileLive(t *testing.T) {
 	e := newRelistEngine(t)
